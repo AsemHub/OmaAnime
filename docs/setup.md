@@ -9,8 +9,22 @@ the README's [Install](../README.md#install).
 
 - **Omarchy 4.0.3 or later** — Quickshell 0.3.1 shell, Hyprland with the Lua config
 - **mpv** (tested on 0.41), **socat**, **ffprobe** (ffmpeg) — the player, its liveness probe, and
-  the subtitle-track check
+  the subtitle-track check. FFmpeg built with GnuTLS (5.0 or later) or with OpenSSL (8.0 or later); tested on 8.0.1
+  and 9.0.2, both on GnuTLS, as Arch and Omarchy ship it. The check asks ffprobe to verify the stream server's
+  certificate, and an ffprobe that cannot is not used. An older FFmpeg built with OpenSSL reads no system CA store,
+  so it refuses every server: episodes still play, but the track check never succeeds (the log's
+  `verify.ffprobe certificate FAIL` lines), so a release's subtitle languages stay unconfirmed. Update FFmpeg
 - **Python 3** — standard library only, no pip packages (tested on 3.14, the version Omarchy ships)
+- **wl-clipboard** (`wl-copy`, `wl-paste`; Omarchy ships it) — copies a sign-in code or a trace id, and reads the
+  clipboard when you paste into one of the plugin's fields (at most 4096 bytes, within two seconds)
+- **coreutils** (`timeout`, `head`, `stdbuf`, `cat`, `sleep`), **bash**, **util-linux** (`kill`) and **procps-ng**
+  (`pkill`), all part of every Omarchy install — every command whose answer the plugin's panel waits for has a time
+  limit (a minute for what stays on this computer; ten minutes or more for what asks AniList, TorBox or an indexer,
+  always longer than the command's own waits at your settings' largest values) and a limit on how much of its answer
+  is read. Some have no time limit, on purpose: playing an episode and signing in to TorBox with a code (they wait for
+  TorBox, or for you); showing, hiding, starting or stopping the player and a waiting episode's choices (they belong
+  to the player and the play, which the panel never ends); and the programs the panel only opens for you (your
+  browser, your AI agent's terminal)
 - **An AniList account** — the list is the source of truth for what you watch
 - **A TorBox account** (Essential is enough) — the stream provider. Real-Debrid works as a secondary
   provider but rejects most anime releases; see [Providers](#providers). Without one of the two

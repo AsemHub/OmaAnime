@@ -161,8 +161,9 @@ ANCHOR_PREFERENCE = ("eng", "spa", "por", "fre", "ger", "ita")
 def _anchor_langs(release: dict) -> set[str]:
     """Languages of this release for which a *downloadable* anchor track exists — the same predicate
     `_anchor_track()` applies, so the tier cannot promise an anchor the estimator will not find."""
-    return {normalize_lang(t.get("lang")) for t in (release.get("tracks") or [])
-            if not t.get("forced") and (t.get("format") or "").upper() in SUBTITLE_FORMATS and t.get("url")}
+    tracks = release.get("tracks") or []
+    return {normalize_lang(t.get("lang")) for t in tracks
+            if not core.signs_track(t, tracks) and (t.get("format") or "").upper() in SUBTITLE_FORMATS and t.get("url")}
 
 
 def _shared_anchor(chosen: dict, cand: dict) -> str | None:
@@ -194,7 +195,9 @@ def _donor_record(cand: dict, track: dict, tier: int, anchor: str | None) -> dic
         "group": parsed.get("group"), "source": parsed.get("source"), "seeders": cand.get("seeders") or 0,
         "tier": tier, "tier_name": TIER_NAMES.get(tier, "?"), "anchor_lang": anchor,
         "track_id": track.get("id"), "lang": track.get("lang"), "format": track.get("format"),
-        "forced": bool(track.get("forced")), "default": bool(track.get("default")),
+        # A signs track (`core.signs_track` with the donor's list: named signs, or flagged forced where the list pairs a
+        # forced track with a full one) is last (`order_donors`).
+        "forced": core.signs_track(track, cand.get("tracks") or [track]), "default": bool(track.get("default")),
         "size": track.get("size"), "url": track.get("url"),
         # The donor release's whole track list, so the anchor language can be fetched without
         # another index lookup. Private: the CLI and now-playing pick explicit keys.
@@ -866,10 +869,11 @@ def estimate_from_anchors(log: Log, donor: dict, chosen: dict, donor_text: str, 
 
 
 def _anchor_track(release: dict, lang: str) -> dict | None:
-    for t in release.get("tracks") or []:
+    tracks = release.get("tracks") or []
+    for t in tracks:
         if normalize_lang(t.get("lang")) == normalize_lang(lang) \
                 and (t.get("format") or "").upper() in SUBTITLE_FORMATS \
-                and not t.get("forced") and t.get("url"):
+                and not core.signs_track(t, tracks) and t.get("url"):
             return t
     return None
 

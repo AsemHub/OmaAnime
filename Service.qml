@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
 import "ServiceLogic.js" as Logic
+import "HelperLogic.js" as Bound
 
 // Headless service for the Anime plugin.
 //
@@ -14,7 +15,8 @@ import "ServiceLogic.js" as Logic
 //
 // Durable state (mpv, the Hyprland window, now-playing.json, resume.json) lives outside this process:
 // the shell tears this object down and rebuilds it on every file save under the plugin directory.
-// Nothing here blocks: every CLI call is a Process or execDetached.
+// Nothing here blocks: every CLI call is a `Helper` (Helper.qml: a deadline, a cap on what is read, a watchdog) or a
+// detached launch (`Bound.detached` puts a deadline in front of the ones that are helpers).
 Item {
   id: root
   visible: false
@@ -184,7 +186,33 @@ Item {
   property string playSeenTrace: ""
   readonly property string notice: socketWarning !== "" ? socketWarning
                                  : (staleWarning !== "" ? staleWarning
-                                 : (tokenWarning !== "" ? tokenWarning : rateWarning))
+                                 : (helperNotice !== "" ? helperNotice
+                                 : (tokenWarning !== "" ? tokenWarning : rateWarning)))
+
+  // Every process this Service and Browse wait for is a `Helper`, and each tells `helperReport` how its run went.
+  // `Bound.note` keeps the line a slow or cut helper shows until it next ends well or half a minute has passed
+  // (third in `notice`: wrong right now, like the two before it), says what is logged (a helper cut every ten
+  // seconds logs its first cut and every twentieth), and records each helper's longest and largest good run. Never
+  // the output itself.
+  property var helperBook: Bound.book()
+  readonly property string helperNotice: Bound.notice(helperBook)
+  // A line whose helper does not run again (a sign-in, a show's page) goes when its time is up.
+  Timer {
+    interval: 5000
+    repeat: true
+    running: Bound.hasLines(root.helperBook)
+    onTriggered: root.helperBook = Bound.prune(root.helperBook, Date.now())
+  }
+  function helperReport(r) {
+    var noted = Bound.note(helperBook, r, Date.now())
+    helperBook = noted.book
+    if (!noted.log) return
+    // On the console too: when the plugin's command is what is missing, `log-event` cannot write the line.
+    if (noted.log.level === "warn") console.warn("[omaanime] " + noted.log.stage + " " + JSON.stringify(noted.log.data))
+    if (!bin) return
+    Quickshell.execDetached(Bound.detached("log-event",
+      Logic.logEventLaunch(bin, r.trace || newTrace("helper"), "ui", noted.log.stage, noted.log.data, noted.log.level)))
+  }
 
   readonly property bool playing: running && !idle && !paused
   readonly property bool hasMedia: running && !idle && nowPlaying !== null
@@ -201,7 +229,7 @@ Item {
 
   function logEvent(trace, stage, data) {
     if (!bin) return
-    Quickshell.execDetached(Logic.logEventLaunch(bin, trace, "ui", stage, data))
+    Quickshell.execDetached(Bound.detached("log-event", Logic.logEventLaunch(bin, trace, "ui", stage, data)))
   }
 
   // The service's own lifecycle, under component "service" in the same JSONL the CLI writes, and
@@ -210,7 +238,8 @@ Item {
   // file ever wrote a line.
   function logService(stage, data, level) {
     if (!bin) return
-    Quickshell.execDetached(Logic.logEventLaunch(bin, socketTrace || newTrace("socket"), "service", stage, data, level))
+    Quickshell.execDetached(Bound.detached("log-event",
+      Logic.logEventLaunch(bin, socketTrace || newTrace("socket"), "service", stage, data, level)))
   }
 
   // ---------------------------------------------------------------- actions
@@ -219,6 +248,7 @@ Item {
     var trace = newTrace(action)
     lastTrace = trace
     logEvent(trace, "click", { action: action, args: args })
+    // A player command: left as it was, with no deadline in front (the player's launch is never changed).
     Quickshell.execDetached(Logic.cliLaunch([bin, "--trace", trace], args))
     if (Logic.socketExpects(args)) expectPlayer(action)
     settle.restart()
@@ -374,31 +404,32 @@ Item {
     accountsProc.running = true
   }
 
-  Process {
+  Helper {
     id: accountsProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.accountsLoading = false
-        // The open's request is used by this answer, whatever it is, so a later read-back (after an
-        // add, check or remove) never asks for a local server.
-        var findWanted = root.torznabFindWanted
-        root.torznabFindWanted = false
-        var a
-        try {
-          a = JSON.parse(this.text)
-        } catch (e) {
-          root.accountsError = "could not read the account state"
-          return
-        }
-        if (a && typeof a === "object" && a.ok === false) {
-          root.accountsError = String(a.error || "could not read the account state")
-          return
-        }
-        if (a && typeof a === "object") root.accounts = a
-        // An open of the sheet asked for it, and servers can be added to the Torznab list: look for a local one.
-        if (findWanted && a && typeof a === "object" && Logic.torznabListUsable(a.torznab)) root.findLocalTorznab()
+    name: "accounts"
+    sink: root.helperReport
+    onStreamFinished: {
+      root.accountsLoading = false
+      // The open's request is used by this answer, whatever it is, so a later read-back (after an
+      // add, check or remove) never asks for a local server.
+      var findWanted = root.torznabFindWanted
+      root.torznabFindWanted = false
+      var a
+      try {
+        a = JSON.parse(this.text)
+      } catch (e) {
+        root.accountsError = "could not read the account state"
+        return
       }
+      if (a && typeof a === "object" && a.ok === false) {
+        root.accountsError = String(a.error || "could not read the account state")
+        return
+      }
+      if (a && typeof a === "object") root.accounts = a
+      // An open of the sheet asked for it, and servers can be added to the Torznab list: look for a local one.
+      if (findWanted && a && typeof a === "object" && Logic.torznabListUsable(a.torznab)) root.findLocalTorznab()
     }
+    onFailed: function (why) { root.accountsError = why.line }
     onExited: function (code) {
       if (code !== 0) root.accountsLoading = false
       if (root.accountsQueued) {
@@ -414,7 +445,7 @@ Item {
   // for a wifi passphrase (`plugins/panels/network/Panel.qml:776-785`), and the reason `auth`
   // refuses a `--token <value>` at all. `stdinEnabled` defaults to false and `write()`
   // does nothing while it is; setting it false straight after the write is what gives the CLI its
-  // EOF (verified against the installed Quickshell 0.3.1 docs).
+  // EOF (verified against the installed Quickshell 0.3.1 docs). `Helper` does both with its `secret`.
   // `true` when the token was taken; otherwise why not, "busy" or "no_cli", so Browse says
   // "another sign-in is being checked" only when one is. Browse keeps a refused token in its field either way.
   function signIn(provider, secret) {
@@ -433,40 +464,38 @@ Item {
     var trace = newTrace("auth")
     logEvent(trace, "ui.accounts.signin", { provider: String(provider) })   // never the secret
     authProc.provider = String(provider)
-    authProc.secret = String(secret)
+    authProc.secret = String(secret) + "\n"
     Logic.cliOn(authProc, [bin, "--trace", trace, "auth"], [provider, "--token", "-"])
     authProc.running = true
     return true
   }
 
-  Process {
+  Helper {
     id: authProc
+    name: "auth"
+    sink: root.helperReport
     property string provider: ""
-    property string secret: ""
-    stdinEnabled: true
-    onStarted: {
-      write(secret + "\n")
-      secret = ""                 // gone from this object the moment it is handed over
-      stdinEnabled = false        // the CLI's EOF
-    }
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var r
-        try {
-          r = JSON.parse(this.text)
-        } catch (e) {
-          root.accountsError = "sign-in failed; see `omarchy-anime trace last`"
-          return
-        }
-        if (r && r.ok === false) {
-          root.accountsError = String(r.error || "the provider did not accept that token")
-          return
-        }
-        root.accountsError = ""
-        root.loadAccounts(true)     // the read-back is what the row draws
-        // A new AniList sign-in ends "Sign in to AniList" now, not at the next five-minute read.
-        if (authProc.provider === "anilist") root.noteAnilistAccountChanged("signin")
+    onStreamFinished: {
+      var r
+      try {
+        r = JSON.parse(this.text)
+      } catch (e) {
+        root.accountsError = "sign-in failed; see `omarchy-anime trace last`"
+        return
       }
+      if (r && r.ok === false) {
+        root.accountsError = String(r.error || "the provider did not accept that token")
+        return
+      }
+      root.accountsError = ""
+      root.loadAccounts(true)     // the read-back is what the row draws
+      // A new AniList sign-in ends "Sign in to AniList" now, not at the next five-minute read.
+      if (authProc.provider === "anilist") root.noteAnilistAccountChanged("signin")
+    }
+    // Cut: the token may or may not have been saved, so the row is read back and the line says so.
+    onFailed: function (why) {
+      root.accountsError = why.line
+      root.loadAccounts(true)
     }
     onExited: function (code) {
       authProc.secret = ""
@@ -571,7 +600,13 @@ Item {
   function copyDeviceCode(code) {
     deviceCopiedTrace = deviceProc.trace
     torboxCodeClip = ""
-    if (deviceCopyProc.running) deviceCopyProc.running = false
+    if (deviceCopyProc.running) {
+      // A copy is still on its way: it is stopped, and this code is copied once that one has ended.
+      deviceCopyProc.next = String(code)
+      deviceCopyProc.nextTrace = deviceProc.trace
+      deviceCopyProc.running = false
+      return
+    }
     deviceCopyProc.secret = String(code)
     deviceCopyProc.trace = deviceProc.trace
     deviceCopyProc.running = true
@@ -584,51 +619,58 @@ Item {
              { provider: "torbox", clipboard: torboxCodeClip, exit: code })
   }
 
-  Process {
+  Helper {
     id: deviceCopyProc
-    property string secret: ""
+    name: "device-copy"
+    sink: root.helperReport
     property string trace: ""
+    property string next: ""
+    property string nextTrace: ""
     command: ["wl-copy"]
-    stdinEnabled: true
-    onStarted: {
-      write(secret)
-      secret = ""                 // gone from this object the moment it is handed over
-      stdinEnabled = false        // wl-copy's EOF
-    }
     onExited: function (code) {
       deviceCopyProc.secret = ""
-      stdinEnabled = true
+      if (deviceCopyProc.next !== "") {
+        deviceCopyProc.secret = deviceCopyProc.next
+        deviceCopyProc.trace = deviceCopyProc.nextTrace
+        deviceCopyProc.next = ""
+        deviceCopyProc.running = true
+        return
+      }
       root.deviceCopyEnded(code)
     }
   }
 
-  Process {
+  Helper {
     id: deviceProc
+    name: "device"
+    sink: root.helperReport
     property string trace: ""
-    stderr: SplitParser {
-      splitMarker: "\n"
-      onRead: function (line) {
-        if (root.deviceExpectedStop) return          // a stopped run's progress is not the sheet's
-        var ev = Logic.deviceEvent(line)
-        if (ev) root.setTorBoxDevice(Logic.deviceReduce(root.torboxDevice, ev))
-      }
+    onErrLine: function (line) {
+      if (root.deviceExpectedStop) return          // a stopped run's progress is not the sheet's
+      var ev = Logic.deviceEvent(line)
+      if (ev) root.setTorBoxDevice(Logic.deviceReduce(root.torboxDevice, ev))
     }
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var r = null
-        try { r = JSON.parse(this.text) } catch (e) { r = null }
-        root.deviceStreamDone = true
-        if (!root.deviceExpectedStop) {
-          root.setTorBoxDevice(Logic.deviceFinish(root.torboxDevice, r))
-        } else if (r && r.saved === true) {
-          // Stopped too late: the token was already saved. The disk wins over "Cancelled.".
-          root.logEvent(deviceProc.trace || root.newTrace("auth"), "ui.accounts.device",
-                        { provider: "torbox", state: "saved_after_stop", queued: root.deviceQueued })
-          if (root.deviceQueued) root.loadAccounts(true)
-          else root.setTorBoxDevice(Logic.deviceFinish(root.torboxDevice, r))
-        }
-        root.deviceRunEnded()
+    // It never started, or its answer was over the cap: there is no end of output to wait for, and the token may
+    // have been saved all the same, so the row is read back.
+    onFailed: function (why) {
+      root.deviceStreamDone = true
+      root.accountsError = why.line
+      root.loadAccounts(true)
+    }
+    onStreamFinished: {
+      var r = null
+      try { r = JSON.parse(this.text) } catch (e) { r = null }
+      root.deviceStreamDone = true
+      if (!root.deviceExpectedStop) {
+        root.setTorBoxDevice(Logic.deviceFinish(root.torboxDevice, r))
+      } else if (r && r.saved === true) {
+        // Stopped too late: the token was already saved. The disk wins over "Cancelled.".
+        root.logEvent(deviceProc.trace || root.newTrace("auth"), "ui.accounts.device",
+                      { provider: "torbox", state: "saved_after_stop", queued: root.deviceQueued })
+        if (root.deviceQueued) root.loadAccounts(true)
+        else root.setTorBoxDevice(Logic.deviceFinish(root.torboxDevice, r))
       }
+      root.deviceRunEnded()
     }
     onExited: function (code) {
       root.deviceExited = true
@@ -670,9 +712,12 @@ Item {
     return true
   }
 
-  Process {
+  Helper {
     id: signOutProc
+    name: "signout"
+    sink: root.helperReport
     property string provider: ""
+    onFailed: function (why) { root.accountsError = why.line }
     onExited: function () {
       root.loadAccounts(true)
       if (signOutProc.provider === "anilist") root.noteAnilistAccountChanged("signout")   // the lists go with it
@@ -695,7 +740,7 @@ Item {
     logEvent(trace, "ui.accounts.torznab", { action: "add" })        // never the address or the key
     torznabBusy = "add"
     torznabAnswer = null
-    torznabAddProc.secret = String(url).trim() + "\n" + String(key).trim()
+    torznabAddProc.secret = String(url).trim() + "\n" + String(key).trim() + "\n"
     torznabAddProc.command = [bin, "--trace", trace, "torznab", "add", "--stdin"]
     torznabAddProc.running = true
     return true
@@ -753,15 +798,15 @@ Item {
     return true
   }
 
-  Process {
+  Helper {
     id: torznabFindProc
+    name: "torznab-find"
+    sink: root.helperReport
     property string trace: ""
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var r = null
-        try { r = JSON.parse(this.text) } catch (e) { r = null }
-        root.torznabLocal = r && Logic.isList(r.found) ? r : null
-      }
+    onStreamFinished: {
+      var r = null
+      try { r = JSON.parse(this.text) } catch (e) { r = null }
+      root.torznabLocal = r && Logic.isList(r.found) ? r : null
     }
     // A CLI that died before answering (a bad install, an import error) is on the trace, so
     // "found nothing" and "never ran" read differently. No offer is shown either way.
@@ -781,32 +826,30 @@ Item {
     torznabChecks = next
   }
 
-  Process {
+  Helper {
     id: torznabAddProc
-    property string secret: ""
-    stdinEnabled: true
-    onStarted: {
-      write(secret + "\n")
-      secret = ""                 // gone from this object the moment it is handed over
-      stdinEnabled = false        // the CLI's EOF
+    name: "torznab-add"
+    sink: root.helperReport
+    // Cut: the server may or may not have been saved; the line says so and the rows are read back.
+    onFailed: function (why) {
+      root.torznabAnswer = { ok: false, error: why.line }
+      root.loadAccounts(false)
     }
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var r = null
-        try { r = JSON.parse(this.text) } catch (e) { r = null }
-        root.torznabAnswer = r ? r : { ok: false, error: "The server could not be added; see `omarchy-anime trace last`" }
-        // The add's check shows under the server's row too (it is there once the file is read back).
-        if (r && r.check && r.words)
-          root.noteTorznabCheck(String(r.check.row || ""), { ok: r.check.ok, transient: r.check.transient, words: r.words })
-        // A saved server keeps the open's answer: the read-back lists it, so Browse stops offering it, and
-        // another server found beside it is still offered.
-        root.torznabBusy = ""
-        root.loadAccounts(false)    // the rows are the file read back, not this answer
-      }
+    onStreamFinished: {
+      var r = null
+      try { r = JSON.parse(this.text) } catch (e) { r = null }
+      root.torznabAnswer = r ? r : { ok: false, error: "The server could not be added; see `omarchy-anime trace last`" }
+      // The add's check shows under the server's row too (it is there once the file is read back).
+      if (r && r.check && r.words)
+        root.noteTorznabCheck(String(r.check.row || ""),
+                              { ok: r.check.ok, transient: r.check.transient, words: r.words })
+      // A saved server keeps the open's answer: the read-back lists it, so Browse stops offering it, and
+      // another server found beside it is still offered.
+      root.torznabBusy = ""
+      root.loadAccounts(false)    // the rows are the file read back, not this answer
     }
     onExited: function (code) {
       torznabAddProc.secret = ""
-      stdinEnabled = true
       if (root.torznabBusy === "add" && code !== 0) {
         root.torznabBusy = ""
         if (root.torznabAnswer === null)
@@ -817,23 +860,27 @@ Item {
 
   // The row the check was asked for lives on the process, so its answer (or its error) reaches that row whether the
   // exit or the end of stdout arrives first (no ordering between the two).
-  Process {
+  Helper {
     id: torznabCheckProc
+    name: "torznab-check"
+    sink: root.helperReport
     property string row: ""
     property bool answered: false
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var r = null
-        try { r = JSON.parse(this.text) } catch (e) { r = null }
-        var servers = r && Logic.isList(r.servers) ? r.servers : []
-        for (var i = 0; i < servers.length; i++) root.noteTorznabCheck(String(servers[i].row || ""), servers[i])
-        if (servers.length === 0)
-          root.noteTorznabCheck(torznabCheckProc.row, { ok: false, error: r && r.error ? String(r.error)
-                                                                                     : "The check did not answer" })
-        torznabCheckProc.answered = true
-        if (root.torznabBusy.indexOf("check:") === 0) root.torznabBusy = ""
-        root.loadAccounts(false)    // what the server is now remembered to be
-      }
+    onFailed: function (why) {
+      root.noteTorznabCheck(torznabCheckProc.row, { ok: false, error: why.line })
+      torznabCheckProc.answered = true
+    }
+    onStreamFinished: {
+      var r = null
+      try { r = JSON.parse(this.text) } catch (e) { r = null }
+      var servers = r && Logic.isList(r.servers) ? r.servers : []
+      for (var i = 0; i < servers.length; i++) root.noteTorznabCheck(String(servers[i].row || ""), servers[i])
+      if (servers.length === 0)
+        root.noteTorznabCheck(torznabCheckProc.row, { ok: false, error: r && r.error ? String(r.error)
+                                                                                   : "The check did not answer" })
+      torznabCheckProc.answered = true
+      if (root.torznabBusy.indexOf("check:") === 0) root.torznabBusy = ""
+      root.loadAccounts(false)    // what the server is now remembered to be
     }
     onExited: function (code) {
       if (root.torznabBusy.indexOf("check:") === 0) root.torznabBusy = ""
@@ -842,21 +889,23 @@ Item {
     }
   }
 
-  Process {
+  Helper {
     id: torznabRemoveProc
+    name: "torznab-remove"
+    sink: root.helperReport
     property string row: ""
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var r = null
-        try { r = JSON.parse(this.text) } catch (e) { r = null }
-        // A failure, and a server that was no longer there (`removed: false`), are said; never a silent success.
-        if (!r || r.ok === false || r.removed === false)
-          root.torznabAnswer = r ? r : { ok: false, error: "The server could not be removed; see `omarchy-anime trace last`" }
-        root.noteTorznabCheck(torznabRemoveProc.row, null)
-        if (root.torznabBusy.indexOf("remove:") === 0) root.torznabBusy = ""
-        root.loadAccounts(false)    // the rows are the file read back
-      }
+    onStreamFinished: {
+      var r = null
+      try { r = JSON.parse(this.text) } catch (e) { r = null }
+      // A failure, and a server that was no longer there (`removed: false`), are said; never a silent success.
+      if (!r || r.ok === false || r.removed === false)
+        root.torznabAnswer = r ? r : { ok: false,
+                                       error: "The server could not be removed; see `omarchy-anime trace last`" }
+      root.noteTorznabCheck(torznabRemoveProc.row, null)
+      if (root.torznabBusy.indexOf("remove:") === 0) root.torznabBusy = ""
+      root.loadAccounts(false)    // the rows are the file read back
     }
+    onFailed: function (why) { root.torznabAnswer = { ok: false, error: why.line } }
     onExited: function (code) {
       if (root.torznabBusy.indexOf("remove:") === 0) root.torznabBusy = ""
       if (code !== 0) root.loadAccounts(false)
@@ -914,6 +963,7 @@ Item {
       return false
     }
     // The wrapper logs `agent.launch` and `agent.exit` itself, with the default agent's name (`Logic.AGENT_SCRIPT`).
+    // The viewer's own terminal and agent: not a helper, so no deadline (it ends when the viewer closes it).
     Quickshell.execDetached(argv)
     agentLaunched = Logic.withKey(agentLaunched, kind, Date.now())
     agentNotes = Logic.withKey(agentNotes, kind, Logic.AGENT_OPENED)
@@ -922,11 +972,12 @@ Item {
 
   // Once both ends of the read are seen, in either order (or it never started): keep the prompts and launch the
   // click that waited, or say on that click's row why there is no prompt. A failed read is tried again next click.
-  function agentPromptsEnd(neverStarted) {
+  function agentPromptsEnd(neverStarted, cause) {
     var p = agentPromptProc
     if (p.done || (!neverStarted && (p.answer === null || p.code === null))) return
     p.done = true
-    var read = neverStarted ? { prompts: null, error: "the plugin's command could not be started" }
+    // `cause`: which it was (never started, took too long, too long an answer), in the Helper's words.
+    var read = neverStarted ? { prompts: null, error: cause || "the plugin's command could not be started" }
                             : Logic.agentPromptsFrom(p.answer)
     logEvent(p.trace, "agent.prompts", { ok: read.prompts !== null, code: p.code, error: read.error })
     var kind = agentPending
@@ -941,32 +992,30 @@ Item {
     }
   }
 
-  Process {
+  Helper {
     id: agentPromptProc
+    name: "agent-prompts"
+    sink: root.helperReport
     property string trace: ""
     property var answer: null             // its stdout, once it has ended
     property var code: null
     property bool done: false
-    stdout: StdioCollector {
-      onStreamFinished: {
-        agentPromptProc.answer = this.text
-        root.agentPromptsEnd(false)
-      }
+    onStreamFinished: {
+      agentPromptProc.answer = this.text
+      root.agentPromptsEnd(false)
     }
     onExited: function (code) {
       agentPromptProc.code = code
       root.agentPromptsEnd(false)
     }
-    // A start that fails (the command gone) gives neither end: Quickshell 0.3.1 only turns `running` off.
-    onRunningChanged: {
-      if (!agentPromptProc.running && agentPromptProc.code === null) root.agentPromptsEnd(true)
-    }
+    // It never started, or was cut: there is no answer to wait for (`Helper` says which on its own line).
+    onFailed: function (why) { root.agentPromptsEnd(true, Bound.cause(why.reason)) }
   }
 
   // After a successful paste the token is usually still on the clipboard. `wl-copy --clear` is the
   // one-line way to take it off, offered rather than done: a clipboard is the user's.
   function clearClipboard() {
-    Quickshell.execDetached(["wl-copy", "--clear"])
+    Quickshell.execDetached(Bound.detached("clipboard", ["wl-copy", "--clear"]))
     logEvent(newTrace("clipboard"), "ui.accounts.clipboard", { cleared: true })
   }
 
@@ -991,6 +1040,7 @@ Item {
                                                          episode: playEpisode } })
       var overWords = [mediaId, episode, "--show"]
       if (release) overWords = overWords.concat(["--release", release])
+      // A play: left exactly as it was, with no deadline in front.
       Quickshell.execDetached(Logic.cliLaunch([bin, "--trace", overTrace, "play"], overWords))
       expectPlayer("play")
       return overTrace
@@ -1084,7 +1134,8 @@ Item {
     var told = playLaterTold
     if (!bin || !told) return ""
     var trace = newTrace("later-dismiss")
-    Quickshell.execDetached(Logic.cliLaunch([bin, "--trace", trace, "later-dismiss"], [told.trace]))
+    Quickshell.execDetached(Bound.detached("later-dismiss",
+      Logic.cliLaunch([bin, "--trace", trace, "later-dismiss"], [told.trace])))
     playLater = ""
     playLaterTold = null
     settle.restart()
@@ -1097,8 +1148,8 @@ Item {
       // A click that runs nothing says why (a sequence's args once did, silently).
       var why = Logic.choiceRefusal(bin, button ? button.args : null)
       var data = { id: String(button && button.id || ""), why: why }
-      if (bin) Quickshell.execDetached(Logic.logEventLaunch(bin, newTrace("choice"), "ui", "ui.choice.refused", data,
-                                                            "warn"))
+      if (bin) Quickshell.execDetached(Bound.detached("log-event",
+        Logic.logEventLaunch(bin, newTrace("choice"), "ui", "ui.choice.refused", data, "warn")))
       else console.warn("[omaanime] ui.choice.refused " + JSON.stringify(data))
       return ""
     }
@@ -1114,6 +1165,7 @@ Item {
       laterProc.running = true
       return trace
     }
+    // A waiting play's choice (a play, a wait kept on, a player command): left as it was, no deadline.
     Quickshell.execDetached(launch)
     if (String(button.id) === "dub" || String(button.id) === "wait") expectPlayer("choice")
     settle.restart()
@@ -1168,18 +1220,23 @@ Item {
                     mediaId: d.mediaId, episode: d.episode })
   }
 
-  Process {
+  Helper {
     id: refusedPickerProc
+    name: "refused-picker"
+    sink: root.helperReport
     property string trace: ""
     property string out: ""
     property var code: null
     property bool streamDone: false
-    stdout: StdioCollector {
-      onStreamFinished: {
-        refusedPickerProc.out = this.text
-        refusedPickerProc.streamDone = true
-        root.refusedPickerDecide()
-      }
+    // No answer to wait for: the press is decided on the exit alone (one SKIP line).
+    onFailed: function (why) {
+      refusedPickerProc.out = ""
+      refusedPickerProc.streamDone = true
+    }
+    onStreamFinished: {
+      refusedPickerProc.out = this.text
+      refusedPickerProc.streamDone = true
+      root.refusedPickerDecide()
     }
     onExited: function (code) {
       refusedPickerProc.code = code
@@ -1258,18 +1315,19 @@ Item {
     releasesProc.running = true
   }
 
-  // A command that could not be started (the plugin's files gone, or the launcher's x bit lost,
-  // while the shell runs). Quickshell 0.3.1 then sends neither a stream end nor `exited`, so without this the next
-  // request would wait for them, and the sheet say "Searching…", until the shell restarts.
-  function releasesStartFailed() {
+  // A search that could not be started (the plugin's files gone, or the launcher's x bit lost, while the shell
+  // runs) or was cut at its deadline or its cap (`Helper`'s `failed`, with the reason and the viewer's line). There is
+  // no end of output to wait for, so the next request does not wait for one and the sheet stops saying "Searching…".
+  function releasesStartFailed(why) {
     logEvent(releasesProc.trace || newTrace("releases"), "ui.picker.start_failed",
              { bin: bin, mediaId: releasesProc.forMedia, episode: releasesProc.forEpisode,
+               reason: why ? String(why.reason) : "no-start",
                queued: releasesQueued ? releasesQueued.trace || null : null })
     releasesExited = true
     releasesStreamDone = true
     if (!releasesQueued) {
       pickerLoading = false
-      pickerError = "the plugin's command could not be started"
+      pickerError = why && why.line ? String(why.line) : "the plugin's command could not be started"
     }
     releasesRunEnded()
   }
@@ -1338,7 +1396,7 @@ Item {
   function copyTrace() {
     var trace = lastErrorTrace || lastTrace
     if (!trace) return ""
-    Quickshell.execDetached(["wl-copy", "--", trace])
+    Quickshell.execDetached(Bound.detached("clipboard", ["wl-copy", "--", trace]))
     logEvent(trace, "trace.copy", { trace: trace })
     return trace
   }
@@ -1570,149 +1628,149 @@ Item {
     statusProc.running = true
   }
 
-  Process {
+  Helper {
     id: statusProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var s
-        try {
-          s = JSON.parse(this.text)
-        } catch (e) {
-          return
+    name: "status"
+    sink: root.helperReport
+    onStreamFinished: {
+      var s
+      try {
+        s = JSON.parse(this.text)
+      } catch (e) {
+        return
+      }
+      if (!s || typeof s !== "object") return
+      root.windowVisible = s.visible === true
+      root.parked = s.parked === true
+      // The decision moved into `Logic.shouldHealPlayer` so it is testable under Node,
+      // and so it stands down while the play that owns this player is still loading — `player
+      // start` kills the hung pid, which used to destroy the very mpv a slow load was opening.
+      if (Logic.shouldHealPlayer(s, root.healing, Date.now() / 1000).heal) {
+        // mpv's core can stop answering IPC; `player start` kills and replaces it.
+        // `clearError()` first, or a still-set `lastErrorHeadline` from
+        // a previous failure wins in Panel.qml's rendering and this sentence never reaches the
+        // user at all.
+        root.healing = true
+        root.clearError()
+        root.lastError = "Player stopped answering; restarting it"
+        healCooldown.restart()
+        root.run("healPlayer", ["player", "start"])
+      } else if (s.responsive === true && root.lastError.indexOf("stopped answering") !== -1) {
+        root.clearError()
+      }
+      // Warn while there is still time to re-authenticate. The claim is decoded from the
+      // token the CLI already holds, so this costs no request; the notice clears itself once a
+      // new token is in place.
+      var tok = s.anilist && typeof s.anilist === "object" ? s.anilist : null
+      root.tokenWarning = Logic.tokenWarningText(tok, "shell")   // `notice` is drawn by popout and overlay
+      // The 90 % step: say it in the UI while there is still budget to say it with.
+      var rate = tok && tok.rate && typeof tok.rate === "object" ? tok.rate : null
+      root.rateWarning = rate && rate.warn === true
+        ? "AniList is nearly rate-limited: " + rate.remaining + " of " + rate.limit
+          + " requests left, resets in " + rate.resetIn + "s"
+        : ""
+      root.subLang = s["current-tracks/sub/lang"] ? String(s["current-tracks/sub/lang"]) : ""
+      root.nowPlaying = s.nowPlaying && typeof s.nowPlaying === "object" ? s.nowPlaying : null
+      var np = root.nowPlaying, lp = root.lastPlayed
+      if (np && Number(np.mediaId) > 0 && Number(np.episode) > 0
+          && !(lp && lp.mediaId === Number(np.mediaId) && lp.episode === Number(np.episode)))
+        root.lastPlayed = { mediaId: Number(np.mediaId), episode: Number(np.episode), at: Date.now() }
+      root.resume = s.resume && typeof s.resume === "object" ? s.resume : null
+      if (s.settings && typeof s.settings === "object") root.settings = s.settings
+      if (s.settingsSource && typeof s.settingsSource === "object") root.settingsSource = s.settingsSource
+      // Only when this run is newer than the last write we made.
+      if (s.settingsEntry && typeof s.settingsEntry === "object"
+          && root.statusStartedAt >= root.settingsWrittenAt)
+        root.settingsEntry = s.settingsEntry
+      if (s.settingsReadOnly && typeof s.settingsReadOnly === "object") root.settingsReadOnly = s.settingsReadOnly
+      root.languageNames = Logic.languageNamesOf(s, root.languageNames)
+      if (s.configPath) root.configPath = String(s.configPath)
+      if (typeof s.socketPath === "string") root.reportedSocketPath = s.socketPath
+      // The socket is not allowed to be the only path to a progress write. While it is
+      // down and the CLI says mpv is up with a file loaded, this poll drives the same `tick` the
+      // socket would have driven, from the position it has already fetched.
+      var fb = Logic.fallbackTick(s, root.socketConnected, root.nowPlaying)
+      if (fb.tick) root.tickAt(fb.pos, fb.dur, fb.eof, "status-poll")
+      // mpv up + socket down for over a minute is a fault, and it gets said out loud —
+      // once in the log at warn level, and continuously in the popout until it clears. The
+      // clock counts only while a player runs, so a player that just appeared is not "down 14 min".
+      // A failed `status` ({ok: false}) has no `running`: unknown, not "no player".
+      var sock = root.socketEvent({ type: "poll", running: typeof s.running === "boolean" ? s.running : null,
+                                    connected: root.socketConnected })
+      if (sock.warn)
+        root.logService("socket.down", { downSeconds: sock.warn.seconds, attempts: sock.state.attempts,
+                                         socketPath: root.socketPath, mpvPid: s.pid || null,
+                                         fallbackTick: fb.tick, fallbackReason: fb.reason }, "warn")
+      root.socketWarning = sock.notice.warn ? sock.notice.text : ""
+      // mpv loads `--script=` once, at process start. The CLI does the comparison; this
+      // says it in the popout, and once in the JSONL the first time each stale episode is seen —
+      // a warn line every ten seconds would be noise, and silence is what made a stale player expensive.
+      var stale = Logic.staleNotice(s)
+      if (stale.warn && !root.staleWarned) {
+        root.staleWarned = true
+        root.logService("player.stale", { pid: s.pid || null, file: stale.file,
+                                          reason: stale.reason }, "warn")
+      } else if (!stale.warn) {
+        root.staleWarned = false
+      }
+      root.staleWarning = stale.warn ? stale.text : ""
+      // `busy` and `lastError` used to describe only the plays this service had spawned
+      // itself. `status.play` is the shared entry every play writes — from the popout, from the
+      // in-player panel, or from a terminal — so both now describe whichever play is real.
+      // Kept raw, not just rendered into `busy`, so Panel.qml can show every
+      // stage the play has passed (`Logic.progressRows`), not only the current one's sentence.
+      root.playEntry = s.play && typeof s.play === "object" ? s.play : null
+      // A play started elsewhere since a refusal (the player's own list): the refusal is about another moment. A play
+      // that was already running beside it (`refusalBeside`) is not one.
+      if (root.playRefusal
+          && Logic.refusalOutlived(root.playEntry, playProc.running, root.lastTrace, root.refusalBeside, false))
+        root.playRefusal = ""
+      var pn = Logic.playNotice(s.play, playProc.running, root.playSeenTrace, Date.now() / 1000)
+      if (!playProc.running) {
+        root.playHeld = pn.held
+        root.playLater = pn.later
+        root.playLaterTold = pn.laterTold
+      }
+      if (pn.adopt) {
+        root.playSeenTrace = pn.trace
+        root.clearError()
+        root.lastError = pn.error
+        root.lastErrorStage = pn.stage
+        root.lastErrorSuggest = pn.suggest
+        root.lastErrorTrace = pn.trace
+        root.lastErrorHeadline = pn.headline
+        root.lastErrorAction = pn.action
+        root.lastErrorHint = pn.hint
+        // Not `stage` — that is one of Log.emit's own parameter names, and this payload
+        // is splatted into it. `failedStage` is what the play-status JSON calls it anyway.
+        root.logService("play.failed", { trace: pn.trace, failedStage: pn.stage,
+                                         episode: s.play ? s.play.episode : null,
+                                         startedHere: false }, "warn")
+        // A play this Service did not start — the player's own episode list runs
+        // `omarchy-anime play` itself — refuses the same way, so it hands over the same way: the picker. The player's
+        // `p` was lent by the play itself (`cli.lend_picker_key`), as for every play.
+        root.lastErrorPicker = Logic.wantsPicker({ ok: false, stage: pn.stage })
+        if (root.lastErrorPicker && s.play && Number(s.play.mediaId) > 0 && Number(s.play.episode) > 0) {
+          root.playMediaId = Number(s.play.mediaId)
+          root.playEpisode = Number(s.play.episode)
+          root.pickerWanted(root.playMediaId, root.playEpisode)
         }
-        if (!s || typeof s !== "object") return
-        root.windowVisible = s.visible === true
-        root.parked = s.parked === true
-        // The decision moved into `Logic.shouldHealPlayer` so it is testable under Node,
-        // and so it stands down while the play that owns this player is still loading — `player
-        // start` kills the hung pid, which used to destroy the very mpv a slow load was opening.
-        if (Logic.shouldHealPlayer(s, root.healing, Date.now() / 1000).heal) {
-          // mpv's core can stop answering IPC; `player start` kills and replaces it.
-          // `clearError()` first, or a still-set `lastErrorHeadline` from
-          // a previous failure wins in Panel.qml's rendering and this sentence never reaches the
-          // user at all.
-          root.healing = true
-          root.clearError()
-          root.lastError = "Player stopped answering; restarting it"
-          healCooldown.restart()
-          root.run("healPlayer", ["player", "start"])
-        } else if (s.responsive === true && root.lastError.indexOf("stopped answering") !== -1) {
-          root.clearError()
-        }
-        // Warn while there is still time to re-authenticate. The claim is decoded from the
-        // token the CLI already holds, so this costs no request; the notice clears itself once a
-        // new token is in place.
-        var tok = s.anilist && typeof s.anilist === "object" ? s.anilist : null
-        root.tokenWarning = Logic.tokenWarningText(tok, "shell")   // `notice` is drawn by popout and overlay
-        // The 90 % step: say it in the UI while there is still budget to say it with.
-        var rate = tok && tok.rate && typeof tok.rate === "object" ? tok.rate : null
-        root.rateWarning = rate && rate.warn === true
-          ? "AniList is nearly rate-limited: " + rate.remaining + " of " + rate.limit
-            + " requests left, resets in " + rate.resetIn + "s"
-          : ""
-        root.subLang = s["current-tracks/sub/lang"] ? String(s["current-tracks/sub/lang"]) : ""
-        root.nowPlaying = s.nowPlaying && typeof s.nowPlaying === "object" ? s.nowPlaying : null
-        var np = root.nowPlaying, lp = root.lastPlayed
-        if (np && Number(np.mediaId) > 0 && Number(np.episode) > 0
-            && !(lp && lp.mediaId === Number(np.mediaId) && lp.episode === Number(np.episode)))
-          root.lastPlayed = { mediaId: Number(np.mediaId), episode: Number(np.episode), at: Date.now() }
-        root.resume = s.resume && typeof s.resume === "object" ? s.resume : null
-        if (s.settings && typeof s.settings === "object") root.settings = s.settings
-        if (s.settingsSource && typeof s.settingsSource === "object") root.settingsSource = s.settingsSource
-        // Only when this run is newer than the last write we made.
-        if (s.settingsEntry && typeof s.settingsEntry === "object"
-            && root.statusStartedAt >= root.settingsWrittenAt)
-          root.settingsEntry = s.settingsEntry
-        if (s.settingsReadOnly && typeof s.settingsReadOnly === "object") root.settingsReadOnly = s.settingsReadOnly
-        root.languageNames = Logic.languageNamesOf(s, root.languageNames)
-        if (s.configPath) root.configPath = String(s.configPath)
-        if (typeof s.socketPath === "string") root.reportedSocketPath = s.socketPath
-        // The socket is not allowed to be the only path to a progress write. While it is
-        // down and the CLI says mpv is up with a file loaded, this poll drives the same `tick` the
-        // socket would have driven, from the position it has already fetched.
-        var fb = Logic.fallbackTick(s, root.socketConnected, root.nowPlaying)
-        if (fb.tick) root.tickAt(fb.pos, fb.dur, fb.eof, "status-poll")
-        // mpv up + socket down for over a minute is a fault, and it gets said out loud —
-        // once in the log at warn level, and continuously in the popout until it clears. The
-        // clock counts only while a player runs, so a player that just appeared is not "down 14 min".
-        // A failed `status` ({ok: false}) has no `running`: unknown, not "no player".
-        var sock = root.socketEvent({ type: "poll", running: typeof s.running === "boolean" ? s.running : null,
-                                      connected: root.socketConnected })
-        if (sock.warn)
-          root.logService("socket.down", { downSeconds: sock.warn.seconds, attempts: sock.state.attempts,
-                                           socketPath: root.socketPath, mpvPid: s.pid || null,
-                                           fallbackTick: fb.tick, fallbackReason: fb.reason }, "warn")
-        root.socketWarning = sock.notice.warn ? sock.notice.text : ""
-        // mpv loads `--script=` once, at process start. The CLI does the comparison; this
-        // says it in the popout, and once in the JSONL the first time each stale episode is seen —
-        // a warn line every ten seconds would be noise, and silence is what made a stale player expensive.
-        var stale = Logic.staleNotice(s)
-        if (stale.warn && !root.staleWarned) {
-          root.staleWarned = true
-          root.logService("player.stale", { pid: s.pid || null, file: stale.file,
-                                            reason: stale.reason }, "warn")
-        } else if (!stale.warn) {
-          root.staleWarned = false
-        }
-        root.staleWarning = stale.warn ? stale.text : ""
-        // `busy` and `lastError` used to describe only the plays this service had spawned
-        // itself. `status.play` is the shared entry every play writes — from the popout, from the
-        // in-player panel, or from a terminal — so both now describe whichever play is real.
-        // Kept raw, not just rendered into `busy`, so Panel.qml can show every
-        // stage the play has passed (`Logic.progressRows`), not only the current one's sentence.
-        root.playEntry = s.play && typeof s.play === "object" ? s.play : null
-        // A play started elsewhere since a refusal (the player's own list): the refusal is about another moment. A play
-        // that was already running beside it (`refusalBeside`) is not one.
-        if (root.playRefusal
-            && Logic.refusalOutlived(root.playEntry, playProc.running, root.lastTrace, root.refusalBeside, false))
-          root.playRefusal = ""
-        var pn = Logic.playNotice(s.play, playProc.running, root.playSeenTrace, Date.now() / 1000)
-        if (!playProc.running) {
-          root.playHeld = pn.held
-          root.playLater = pn.later
-          root.playLaterTold = pn.laterTold
-        }
-        if (pn.adopt) {
-          root.playSeenTrace = pn.trace
-          root.clearError()
-          root.lastError = pn.error
-          root.lastErrorStage = pn.stage
-          root.lastErrorSuggest = pn.suggest
-          root.lastErrorTrace = pn.trace
-          root.lastErrorHeadline = pn.headline
-          root.lastErrorAction = pn.action
-          root.lastErrorHint = pn.hint
-          // Not `stage` — that is one of Log.emit's own parameter names, and this payload
-          // is splatted into it. `failedStage` is what the play-status JSON calls it anyway.
-          root.logService("play.failed", { trace: pn.trace, failedStage: pn.stage,
-                                           episode: s.play ? s.play.episode : null,
-                                           startedHere: false }, "warn")
-          // A play this Service did not start — the player's own episode list runs
-          // `omarchy-anime play` itself — refuses the same way, so it hands over the same way: the picker. The player's
-          // `p` was lent by the play itself (`cli.lend_picker_key`), as for every play.
-          root.lastErrorPicker = Logic.wantsPicker({ ok: false, stage: pn.stage })
-          if (root.lastErrorPicker && s.play && Number(s.play.mediaId) > 0 && Number(s.play.episode) > 0) {
-            root.playMediaId = Number(s.play.mediaId)
-            root.playEpisode = Number(s.play.episode)
-            root.pickerWanted(root.playMediaId, root.playEpisode)
-          }
-        }
-        // While our own Process runs it owns the line: its error carries the candidate list.
-        if (!playProc.running) root.busy = pn.busy
-        // The socket may have been asleep in backoff while mpv came up through the CLI. A *new*
-        // mpv (different pid) has a brand new socket, so its backoff starts over at one second;
-        // the same mpv we have already failed against keeps the backoff it has earned.
-        // Note the `running` guard: restarting a 15 s timer from a 10 s poll would starve it and
-        // the socket would never be retried at all.
-        if (s.running === true && !root.socketConnected) {
-          var pid = Number(s.pid) || 0
-          if (pid !== root.socketPid) {
-            root.socketPid = pid
-            reconnect.interval = 1000
-            reconnect.restart()
-          } else if (!reconnect.running) {
-            reconnect.restart()
-          }
+      }
+      // While our own Process runs it owns the line: its error carries the candidate list.
+      if (!playProc.running) root.busy = pn.busy
+      // The socket may have been asleep in backoff while mpv came up through the CLI. A *new*
+      // mpv (different pid) has a brand new socket, so its backoff starts over at one second;
+      // the same mpv we have already failed against keeps the backoff it has earned.
+      // Note the `running` guard: restarting a 15 s timer from a 10 s poll would starve it and
+      // the socket would never be retried at all.
+      if (s.running === true && !root.socketConnected) {
+        var pid = Number(s.pid) || 0
+        if (pid !== root.socketPid) {
+          root.socketPid = pid
+          reconnect.interval = 1000
+          reconnect.restart()
+        } else if (!reconnect.running) {
+          reconnect.restart()
         }
       }
     }
@@ -1782,40 +1840,34 @@ Item {
   }
 
   // ---------------------------------------------------------------- play
-  Process {
+  Helper {
     id: releasesProc
+    name: "releases"
+    sink: root.helperReport
     // The run's own trace, as `deviceProc.trace`: what the UI says about this run is logged under it, so
     // `omarchy-anime trace <it>` shows a stopped run's stop and exit after the CLI's own lines.
     property string trace: ""
     property var request: null       // what the run is fetching, for a request that may join it
     property int forMedia: 0
     property int forEpisode: 0
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.releasesStreamDone = true
-        if (root.releasesExpectedStop) {
-          // A stopped run's last words belong to the request it was stopped for, not to the sheet.
-          root.logEvent(releasesProc.trace || root.newTrace("releases"), "ui.picker.stopped",
-                        { mediaId: releasesProc.forMedia, episode: releasesProc.forEpisode,
-                          queued: root.releasesQueued })
-        } else {
-          var a = Logic.releasesAnswer(this.text)
-          root.pickerLoading = false
-          if (a.data) root.pickerData = a.data
-          else root.pickerError = a.error
-        }
-        root.releasesRunEnded()
+    onStreamFinished: {
+      root.releasesStreamDone = true
+      if (root.releasesExpectedStop) {
+        // A stopped run's last words belong to the request it was stopped for, not to the sheet.
+        root.logEvent(releasesProc.trace || root.newTrace("releases"), "ui.picker.stopped",
+                      { mediaId: releasesProc.forMedia, episode: releasesProc.forEpisode,
+                        queued: root.releasesQueued })
+      } else {
+        var a = Logic.releasesAnswer(this.text)
+        root.pickerLoading = false
+        if (a.data) root.pickerData = a.data
+        else root.pickerError = a.error
       }
+      root.releasesRunEnded()
     }
-    // In Quickshell 0.3.1 (`src/io/process.cpp`) a run that ends sends its stream end, then `exited`, then this, with
-    // `running` already false; a start that fails sends this alone. So `running` false and still no exit a turn later
-    // is a start that failed.
-    onRunningChanged: {
-      if (releasesProc.running || root.releasesExited) return
-      Qt.callLater(function () {
-        if (!releasesProc.running && !root.releasesExited) root.releasesStartFailed()
-      })
-    }
+    // A start that failed, a deadline or a cap: `Helper` tells them apart (a failed start gives no `exited` in
+    // Quickshell, `src/io/process.cpp`), and every one of them comes here before `exited`.
+    onFailed: function (why) { root.releasesStartFailed(why) }
     onExited: function (code, status) {
       root.releasesExited = true
       // `status` tells how it ended: 0 (NormalExit) is the CLI exiting with `code`; 1 (CrashExit) is a signal, which
@@ -1850,17 +1902,20 @@ Item {
 
   // The told line's Play (`runLaterAction`). Its answer is said only when the click itself could not run; a play it
   // started is the poll's to narrate. Read once both its stdout and its exit are in (`laterPlayEnded`).
-  Process {
+  Helper {
     id: laterPlayProc
+    name: "later-play"
+    sink: root.helperReport
     property string trace: ""
     property real clickedAt: 0
     property var answer: null          // stdout's text, once its stream ended
     property var exit: null            // `{code, status}`, once it exited
-    stdout: StdioCollector {
-      onStreamFinished: {
-        laterPlayProc.answer = this.text
-        root.laterPlayEnded()
-      }
+    // No answer will come: read as a click that printed nothing (`Logic.laterClickFailure` says it, unless a newer
+    // play's claim ended this one).
+    onFailed: function (why) { laterPlayProc.answer = "" }
+    onStreamFinished: {
+      laterPlayProc.answer = this.text
+      root.laterPlayEnded()
     }
     onExited: function (code, status) {
       laterPlayProc.exit = { code: code, status: status }
@@ -1868,100 +1923,119 @@ Item {
     }
   }
 
-  Process {
+  Helper {
     id: laterProc
+    name: "later"
+    sink: root.helperReport
     property string trace: ""
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var answer = Logic.laterAnswer(this.text)
-        root.logEvent(laterProc.trace, "ui.choice.later", { later: answer.later })
-        root.laterAnswer = { later: answer.later, message: answer.message, trace: laterProc.trace }
-        root.refresh()
-      }
+    // Cut: whether the reminder was recorded is not known; the line says so and the entry is read back.
+    onFailed: function (why) {
+      root.laterAnswer = { later: false, message: why.line, trace: laterProc.trace }
+      root.refresh()
+    }
+    onStreamFinished: {
+      var answer = Logic.laterAnswer(this.text)
+      root.logEvent(laterProc.trace, "ui.choice.later", { later: answer.later })
+      root.laterAnswer = { later: answer.later, message: answer.message, trace: laterProc.trace }
+      root.refresh()
     }
   }
 
-  Process {
+  Helper {
     id: playProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.busy = ""
-        root.playRefusal = ""
-        root.playHeld = ""
-        root.playLater = ""
-        root.playLaterTold = null
-        // Cleared up front so a play this Service spawned itself, which never
-        // goes through `Logic.playNotice`, cannot leave a *stale* sentence on screen from whatever
-        // failed before it — every branch below either leaves this cleared or fully overwrites it.
-        root.clearError()
-        var r
-        try {
-          r = JSON.parse(this.text)
-        } catch (e) {
-          root.lastError = "play returned no JSON"
-          root.lastErrorStage = "cli"
-          root.lastErrorSuggest = "run: omarchy-anime trace " + root.lastTrace
-          root.lastErrorTrace = root.lastTrace
-          root.refresh()
-          return
-        }
-        if (r && r.ok === false) {
-          // Kept in pieces: the stage names what failed, the candidates say how far it got, and the
-          // suggest is the CLI's own advice built from what the providers answered (cli.py
-          // describe_probe_errors). Flattening them into one line lost which stage failed and what each
-          // provider answered.
-          root.lastError = String(r.error || r.stage || "play failed")
-          root.lastErrorStage = String(r.stage || "")
-          root.lastErrorSuggest = String(r.suggest || "")
-          root.lastErrorCandidates = Logic.isList(r.candidates) ? r.candidates : []
-          root.lastErrorTrace = String(r.trace || root.lastTrace)
-          // This is the CLI's own direct JSON response, not the
-          // play-status.json entry `Logic.playNotice` reads — but `cli.main`'s top-level `except
-          // StageError` spreads `exc.data` (which `cli.failure_error` puts `say` in) into this same
-          // JSON unfiltered, so it is there too. This is the *common* failure path: a user pressing
-          // play themselves, not one adopted off the poll — it must render the sentence exactly as
-          // richly as that one does, not fall back to the record just because it arrived here first.
-          var said = Logic.errorSentences(r.say, root.lastError, root.lastErrorSuggest)
-          root.lastErrorHeadline = said.headline
-          root.lastErrorAction = said.action
-          root.lastErrorHint = said.hint
-          // The same failure is in the shared entry; this one is richer, so mark it seen.
-          root.playSeenTrace = root.lastErrorTrace
-          // A refusal, or every release failing, hands over to the picker. In the player, the play lent `p` itself
-          // (`cli.lend_picker_key`), whatever started it: Browse, the bar or auto-next.
-          root.lastErrorPicker = Logic.wantsPicker(r)
-          if (root.lastErrorPicker && root.playMediaId > 0)
-            root.pickerWanted(root.playMediaId, root.playEpisode)
-        } else if (r && r.held === true) {
-          // The wait ended without the episode: the choices are held, not failed. The entry comes with the answer, so
-          // Browse shows the buttons now rather than at the next poll.
-          if (r.play && typeof r.play === "object") root.playEntry = r.play
-          root.playHeld = Logic.playNotice(r.play, false, "", Date.now() / 1000).held
-          root.logEvent(root.lastTrace, "play.held", { episode: r.episode || null, trace: String(r.trace || "") })
-        } else if (r && r.later === true) {
-          // "Tell me when it's ready" ended this Service's own waiting play: the popout says it was heard.
-          var told = Logic.playNotice(r.play, false, "", Date.now() / 1000)
-          root.playLater = told.later
-          root.playLaterTold = told.laterTold
-        } else if (r && r.refused === "not_out") {
-          // AniList lists the entry as not yet released: refused before anything started (no claim, no player, no
-          // search). Said as a refusal, not an error; Browse stays open on it.
-          root.playRefusal = String(r.message || "")
-          root.refusalBeside = root.playEntry ? String(root.playEntry.trace || "") : ""
-          refusalClear.restart()
-          root.logEvent(root.lastTrace, "play.not_out", { mediaId: root.playMediaId, episode: r.episode || null })
-        } else if (r && r.claimed === false) {
-          // The episode is already being started by another process, which is publishing its own
-          // progress. Nothing is wrong: the next poll picks its line up through `status.play`.
-          // (`clearError()` already ran unconditionally at the top of this handler.)
-          root.busy = String(r.message || "")
-          root.logEvent(root.lastTrace, "play.already", { holder: String(r.holder || ""),
-                                                          episode: r.episode || null })
-        } else {
-          root.clearError()
-        }
+    name: "play"
+    sink: root.helperReport
+    // The play's command never started (or its answer was over the cap; a play has no deadline): the busy line
+    // goes and the reason is said where a play's error is, with the trace the click was logged under.
+    onFailed: function (why) {
+      root.busy = ""
+      root.playRefusal = ""
+      root.playHeld = ""
+      root.clearError()
+      root.lastError = why.line
+      root.lastErrorHeadline = why.line
+      root.lastErrorStage = "helper"
+      root.lastErrorSuggest = "run: omarchy-anime trace " + root.lastTrace
+      root.lastErrorTrace = root.lastTrace
+      root.refresh()
+    }
+    onStreamFinished: {
+      root.busy = ""
+      root.playRefusal = ""
+      root.playHeld = ""
+      root.playLater = ""
+      root.playLaterTold = null
+      // Cleared up front so a play this Service spawned itself, which never
+      // goes through `Logic.playNotice`, cannot leave a *stale* sentence on screen from whatever
+      // failed before it — every branch below either leaves this cleared or fully overwrites it.
+      root.clearError()
+      var r
+      try {
+        r = JSON.parse(this.text)
+      } catch (e) {
+        root.lastError = "play returned no JSON"
+        root.lastErrorStage = "cli"
+        root.lastErrorSuggest = "run: omarchy-anime trace " + root.lastTrace
+        root.lastErrorTrace = root.lastTrace
         root.refresh()
+        return
       }
+      if (r && r.ok === false) {
+        // Kept in pieces: the stage names what failed, the candidates say how far it got, and the
+        // suggest is the CLI's own advice built from what the providers answered (cli.py
+        // describe_probe_errors). Flattening them into one line lost which stage failed and what each
+        // provider answered.
+        root.lastError = String(r.error || r.stage || "play failed")
+        root.lastErrorStage = String(r.stage || "")
+        root.lastErrorSuggest = String(r.suggest || "")
+        root.lastErrorCandidates = Logic.isList(r.candidates) ? r.candidates : []
+        root.lastErrorTrace = String(r.trace || root.lastTrace)
+        // This is the CLI's own direct JSON response, not the
+        // play-status.json entry `Logic.playNotice` reads — but `cli.main`'s top-level `except
+        // StageError` spreads `exc.data` (which `cli.failure_error` puts `say` in) into this same
+        // JSON unfiltered, so it is there too. This is the *common* failure path: a user pressing
+        // play themselves, not one adopted off the poll — it must render the sentence exactly as
+        // richly as that one does, not fall back to the record just because it arrived here first.
+        var said = Logic.errorSentences(r.say, root.lastError, root.lastErrorSuggest)
+        root.lastErrorHeadline = said.headline
+        root.lastErrorAction = said.action
+        root.lastErrorHint = said.hint
+        // The same failure is in the shared entry; this one is richer, so mark it seen.
+        root.playSeenTrace = root.lastErrorTrace
+        // A refusal, or every release failing, hands over to the picker. In the player, the play lent `p` itself
+        // (`cli.lend_picker_key`), whatever started it: Browse, the bar or auto-next.
+        root.lastErrorPicker = Logic.wantsPicker(r)
+        if (root.lastErrorPicker && root.playMediaId > 0)
+          root.pickerWanted(root.playMediaId, root.playEpisode)
+      } else if (r && r.held === true) {
+        // The wait ended without the episode: the choices are held, not failed. The entry comes with the answer, so
+        // Browse shows the buttons now rather than at the next poll.
+        if (r.play && typeof r.play === "object") root.playEntry = r.play
+        root.playHeld = Logic.playNotice(r.play, false, "", Date.now() / 1000).held
+        root.logEvent(root.lastTrace, "play.held", { episode: r.episode || null, trace: String(r.trace || "") })
+      } else if (r && r.later === true) {
+        // "Tell me when it's ready" ended this Service's own waiting play: the popout says it was heard.
+        var told = Logic.playNotice(r.play, false, "", Date.now() / 1000)
+        root.playLater = told.later
+        root.playLaterTold = told.laterTold
+      } else if (r && r.refused === "not_out") {
+        // AniList lists the entry as not yet released: refused before anything started (no claim, no player, no
+        // search). Said as a refusal, not an error; Browse stays open on it.
+        root.playRefusal = String(r.message || "")
+        root.refusalBeside = root.playEntry ? String(root.playEntry.trace || "") : ""
+        refusalClear.restart()
+        root.logEvent(root.lastTrace, "play.not_out", { mediaId: root.playMediaId, episode: r.episode || null })
+      } else if (r && r.claimed === false) {
+        // The episode is already being started by another process, which is publishing its own
+        // progress. Nothing is wrong: the next poll picks its line up through `status.play`.
+        // (`clearError()` already ran unconditionally at the top of this handler.)
+        root.busy = String(r.message || "")
+        root.logEvent(root.lastTrace, "play.already", { holder: String(r.holder || ""),
+                                                        episode: r.episode || null })
+      } else {
+        root.clearError()
+      }
+      root.refresh()
     }
   }
 
@@ -1995,41 +2069,44 @@ Item {
     onTriggered: root.tick(false)
   }
 
-  Process {
+  Helper {
     id: tickProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var r
-        try {
-          r = JSON.parse(this.text)
-        } catch (e) {
-          return
-        }
-        if (!r || typeof r !== "object") return
-        root.resume = { pos: r.position, watched: r.watched || r.already }
-        // The write the tick just tried failed and was queued; try it again straight away rather
-        // than leaving it for the ten-minute timer.
-        if (r.progress && r.progress.queued === true) root.flushProgress("tick")
-        if (r.watched === true) {
-          root.refresh()
-          root.refreshWatching()
-        }
-        // The gate used to live here as `r.watched === true && root.eof`, and those are
-        // never true together except when one tick straddles the threshold and the end of the
-        // file: `watched` fires once, at 85%, where `eof` is still false. The decision is in
-        // ServiceLogic so the node suite can hold it to the tick sequences the log actually shows.
-        var an = Logic.autoNextDecision(r, { autoNext: root.autoNext, eof: root.eof,
-                                             lastAdvance: root.lastAdvance })
-        if (an.play) {
-          root.lastAdvance = { mediaId: an.mediaId, episode: an.episode }
-          root.logEvent(root.newTrace("autonext"), "autonext",
-                        { mediaId: an.mediaId, episode: an.episode, from: r.episode })
-          // Set only around this call: `play()` returns early while another play runs, and a flag
-          // left set would make the viewer's next manual play count as auto-next.
-          root.pendingAutoNext = true
-          root.play(an.mediaId, an.episode)
-          root.pendingAutoNext = false
-        }
+    name: "tick"
+    sink: root.helperReport
+    // Cut: the progress may or may not have reached AniList. The next tick, ten seconds on, sends it again (the
+    // CLI skips a repeat or a lower value); what the popout shows is read again now.
+    onFailed: function (why) { root.refresh() }
+    onStreamFinished: {
+      var r
+      try {
+        r = JSON.parse(this.text)
+      } catch (e) {
+        return
+      }
+      if (!r || typeof r !== "object") return
+      root.resume = { pos: r.position, watched: r.watched || r.already }
+      // The write the tick just tried failed and was queued; try it again straight away rather
+      // than leaving it for the ten-minute timer.
+      if (r.progress && r.progress.queued === true) root.flushProgress("tick")
+      if (r.watched === true) {
+        root.refresh()
+        root.refreshWatching()
+      }
+      // The gate used to live here as `r.watched === true && root.eof`, and those are
+      // never true together except when one tick straddles the threshold and the end of the
+      // file: `watched` fires once, at 85%, where `eof` is still false. The decision is in
+      // ServiceLogic so the node suite can hold it to the tick sequences the log actually shows.
+      var an = Logic.autoNextDecision(r, { autoNext: root.autoNext, eof: root.eof,
+                                           lastAdvance: root.lastAdvance })
+      if (an.play) {
+        root.lastAdvance = { mediaId: an.mediaId, episode: an.episode }
+        root.logEvent(root.newTrace("autonext"), "autonext",
+                      { mediaId: an.mediaId, episode: an.episode, from: r.episode })
+        // Set only around this call: `play()` returns early while another play runs, and a flag
+        // left set would make the viewer's next manual play count as auto-next.
+        root.pendingAutoNext = true
+        root.play(an.mediaId, an.episode)
+        root.pendingAutoNext = false
       }
     }
   }
@@ -2045,22 +2122,25 @@ Item {
     flushProc.running = true
   }
 
-  Process {
+  Helper {
     id: flushProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var r
-        try {
-          r = JSON.parse(this.text)
-        } catch (e) {
-          return
-        }
-        if (!r || !Logic.isList(r.flushed) || r.flushed.length === 0) return
-        // A flushed write changes the list on AniList, so the cached one is stale (the CLI already
-        // unlinked its own cache; this re-reads it) and the popout should show the new episode.
-        root.refreshWatching()
-        root.refresh()
+    name: "flush"
+    sink: root.helperReport
+    // Cut: what was not sent is still queued (the CLI rewrites its queue only at the end) and goes with the next
+    // flush, in ten minutes or after the next tick that queues; the list is read again now.
+    onFailed: function (why) { root.refreshWatching() }
+    onStreamFinished: {
+      var r
+      try {
+        r = JSON.parse(this.text)
+      } catch (e) {
+        return
       }
+      if (!r || !Logic.isList(r.flushed) || r.flushed.length === 0) return
+      // A flushed write changes the list on AniList, so the cached one is stale (the CLI already
+      // unlinked its own cache; this re-reads it) and the popout should show the new episode.
+      root.refreshWatching()
+      root.refresh()
     }
   }
 
@@ -2082,7 +2162,8 @@ Item {
   function warmCovers() {
     if (!bin || coversWarmed) return
     coversWarmed = true
-    Quickshell.execDetached([bin, "covers", "warm", "--view", "watching", "--budget", "20"])
+    Quickshell.execDetached(Bound.detached("covers-warm",
+                                           [bin, "covers", "warm", "--view", "watching", "--budget", "20"]))
   }
 
   function refreshWatching() {
@@ -2110,40 +2191,40 @@ Item {
     watchingStateLogged = state
   }
 
-  Process {
+  Helper {
     id: watchingProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        // Superseded: the re-run `onExited` starts answers instead, so an answer read
-        // before a sign-in or sign-out never lands on top of it.
-        if (root.watchingStale) return
-        var list = null
-        try {
-          list = JSON.parse(this.text)
-        } catch (e) {
-          list = null
-        }
-        var failure = Logic.listFailure(list)
-        if (failure) {
-          // Signed out or a refused token: the rows belong to an account this side can no longer
-          // read. A network failure keeps the last good list.
-          if (Logic.listFailureDropsRows(failure)) {
-            root.watching = []
-            root.watchingSaved = null
-          }
-          root.watchingFailure = failure
-          root.noteWatchingState(failure, root.watching.length, null)
-          return
-        }
-        // A fresh list, or the saved one AniList's outage answered with: its rows show either way.
-        var rows = Logic.listAnswerRows(list)
-        root.watching = rows
-        root.watchingLoaded = true
-        root.watchingFailure = null
-        root.watchingSaved = Logic.listAnswerStale(list)
-        root.noteWatchingState(null, rows.length, root.watchingSaved)
-        root.warmCovers()
+    name: "watching"
+    sink: root.helperReport
+    onStreamFinished: {
+      // Superseded: the re-run `onExited` starts answers instead, so an answer read
+      // before a sign-in or sign-out never lands on top of it.
+      if (root.watchingStale) return
+      var list = null
+      try {
+        list = JSON.parse(this.text)
+      } catch (e) {
+        list = null
       }
+      var failure = Logic.listFailure(list)
+      if (failure) {
+        // Signed out or a refused token: the rows belong to an account this side can no longer
+        // read. A network failure keeps the last good list.
+        if (Logic.listFailureDropsRows(failure)) {
+          root.watching = []
+          root.watchingSaved = null
+        }
+        root.watchingFailure = failure
+        root.noteWatchingState(failure, root.watching.length, null)
+        return
+      }
+      // A fresh list, or the saved one AniList's outage answered with: its rows show either way.
+      var rows = Logic.listAnswerRows(list)
+      root.watching = rows
+      root.watchingLoaded = true
+      root.watchingFailure = null
+      root.watchingSaved = Logic.listAnswerStale(list)
+      root.noteWatchingState(null, rows.length, root.watchingSaved)
+      root.warmCovers()
     }
     onExited: function () {
       if (!root.watchingStale) return

@@ -19,7 +19,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 # The name the plugin's own directories and runtime files carry, so it shares none of them with another
 # plugin with the same CLI name; the CLI binary keeps its `omarchy-anime` name because it lives
 # inside the plugin folder.
@@ -644,6 +644,46 @@ def track_title_names(title, lang) -> bool:
     short = [w for w in words if len(w) <= 3]
     tokens = set(_TITLE_TOKEN.findall(text))
     return any(w in tokens or f"{w}sub" in tokens or f"{w}subs" in tokens for w in short)
+
+
+# A subtitle track's title naming signs, songs or forced lines only (`Signs & Songs`, `English (Signs)`, `Forced`).
+SIGNS_TITLE = re.compile(r"sign|song|karaoke|forced|lyrics", re.I)
+
+
+def signs_title(track: dict) -> bool:
+    """A track whose title (mpv's `title`, an add-on's `name`) names signs, songs or forced lines (`SIGNS_TITLE`)."""
+    return bool(SIGNS_TITLE.search(str(track.get("title") or track.get("name") or "")))
+
+
+def track_language(track: dict) -> str:
+    """The language a track's tag names, for comparing tracks of one list: its `LANGUAGE_TABLE` code, else the tag's
+    first subtag (`und` for none)."""
+    tag = _tag(track.get("lang")) or "und"
+    return fold_language(tag) or tag.split("-")[0]
+
+
+def forced_pairs(tracks: list[dict]) -> list[str]:
+    """The languages (`track_language`) of a track list that hold a track flagged forced next to a full one of their
+    own (neither flagged nor titled signs). A muxer that flags one language's signs track forced next to its full one
+    uses the flag for signs, so the list's other forced tracks are read as signs too."""
+    full = {track_language(t) for t in tracks if not t.get("forced") and not signs_title(t)}
+    return sorted({track_language(t) for t in tracks if t.get("forced") and track_language(t) in full})
+
+
+def signs_track(track: dict, tracks: list[dict] | None = None) -> bool:
+    """A track that is not a language's full subtitles: titled as signs (`signs_title`), or flagged forced (mpv's and an
+    add-on's `forced`, Android's `Format.selectionFlags`) in a list that uses the flag for signs (`forced_pairs`).
+    `tracks` is the list the track sits in. Next to a full track of its language a forced one is the signs one (tens
+    of cues against hundreds); a language's only track flagged forced, in a list that pairs no forced track with a
+    full one, is most often its whole subtitles (a release with one subtitle track, flagged forced and default). The
+    index's track records carry no size or cue count to tell the two apart, so the list's own use of the flag
+    decides. A forced track tagged `zxx` (no language) is never a language's subtitles. Without `tracks` the flag
+    alone decides."""
+    if signs_title(track):
+        return True
+    if not track.get("forced"):
+        return False
+    return tracks is None or track_language(track) == "zxx" or bool(forced_pairs(tracks))
 
 
 # ----------------------------------------------------------------------------- logging

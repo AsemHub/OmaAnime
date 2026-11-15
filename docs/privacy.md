@@ -54,7 +54,9 @@ search text. Its command line holds the command and its fixed words (`omarchy-an
 (an action, a time, a random part, at most an episode number), a notification click's random token, and at most a
 language, a font, a sign-in page or the setup prompt you hand your AI agent. Everything else travels in the
 `OMAANIME_ARGS` environment variable, a JSON list of words that `omarchy-anime` adds after its own arguments and
-removes from its environment before it starts anything, so nothing it starts inherits it. Thumbnail conversion
+removes from its environment before it starts anything, so nothing it starts inherits it. The panel runs the command
+under `timeout` and `bash` (its time limit and the limit on what is read of its answer); those hold the same variable
+in their own environment for as long as the command runs, and an environment is readable only by you. Thumbnail conversion
 (`ffmpeg`) reads the picture on its input and writes in the plugin's thumbnail cache: the show's own folder there, or
 the cache itself for the one shared backdrop. So neither the show's id nor the picture's cached name is on its command
 line. The log still records the whole command (`cli start`, with how many of its words came in the variable), in its
@@ -135,6 +137,13 @@ player couldn't confirm TorBox's server was genuine, so it didn't open episode 7
 network". Your scripts still load, mpv-mpris (`/etc/mpv/scripts/mpris.so`, the media keys) included, and mpv-mpris
 publishes the playing address, key included, as `xesam:url` on your desktop session bus: any program running as
 you can read it there, as it can read your token files; no other user can.
+
+**The subtitle-track check** (`ffprobe`, before a play, when a release's languages are not known) reads the same
+address, so it checks the certificate too: the plugin tells ffprobe to verify it, gives it only an https address,
+and does not run the check with an ffprobe that cannot verify. When the certificate does not check out the request
+and your key are never sent and the release is played without that check. One case is left: if the stream server
+itself, after its certificate checked out, redirects to a plain `http://` address, FFmpeg before 9.0 follows it
+(9.0 and later refuse it). TorBox's servers have not done so in any play recorded while this was written.
 
 The plugin never joins a torrent swarm: nothing is uploaded to other peers, and nothing is fetched
 from a package registry while it runs.

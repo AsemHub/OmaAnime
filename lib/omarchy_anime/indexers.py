@@ -20,8 +20,9 @@ Optional capabilities, each switching its feature on only when some loaded add-o
   returned (`query.release_id` is that release's `id`), answers
   `{"tracks": [track, ...], "complete": bool, "first_read": bool}`. A track is
   `{id, lang, format, name, default, forced, size, url}`: `lang` an ISO 639-2 code, `format` ASS/SSA/SRT
-  (others are listed but never used), `forced` a signs-only track (its language does not count), `url`
-  where its text lives (a track without one counts for its language but is never fetched).
+  (others are listed but never used), `forced` a signs-only track (its language does not count, nor does a
+  track whose `name` says signs, songs or forced), `url` where its text lives (a track without one counts for
+  its language but is never fetched).
   `complete: False` means the indexer has not read the release yet, so its languages are unknown, not
   absent; `first_read: True` means this is the first time the add-on has read the release, and only
   then do its languages count toward the learned group statistics (read it once and cache it). An
@@ -1099,11 +1100,13 @@ class SubtitleTracks(CapabilityHandle):
         """`{status, tracks, languages, first_read, read_from}` for one release (a record or a
         `{indexer, release_id}` reference), or None when no loaded add-on can be asked about it. `status`
         is "complete", "incomplete" (the indexer has not read it yet: `languages` None, unknown) or
-        "failed" (the call raised, timed out or answered junk; logged). `languages` leaves out forced
-        (signs-only) tracks. `read_from` is the `{indexer, release_id}` asked (`target`); a caller that takes
-        the tracks onto a record stamps it there as `tracks_from` (`tracks_key`). `budget_s` is a caller's deadline,
-        `deadline_of` whose it is and `hangs` whether a read cut at it marks the add-on hung (`CapabilityHandle`);
-        `skip` names add-ons not to ask (`target`)."""
+        "failed" (the call raised, timed out or answered junk; logged). `languages` leaves out signs
+        tracks (`core.signs_track` with the release's list: named signs/songs/forced as `English (Signs)`, or flagged
+        forced in a release that pairs a forced track with a full one; `_forced_only` logs the flagged ones).
+        `read_from` is the `{indexer, release_id}` asked (`target`); a caller that takes the tracks onto a record
+        stamps it there as `tracks_from` (`tracks_key`). `budget_s` is a caller's deadline, `deadline_of` whose it
+        is and `hangs` whether a read cut at it marks the add-on hung (`CapabilityHandle`); `skip` names add-ons
+        not to ask (`target`)."""
         passed: list = []
         found = self.target(release, passed, skip)
         if found is None:
@@ -1133,9 +1136,28 @@ class SubtitleTracks(CapabilityHandle):
                                   f"(empty when the release has none)")
             return failed
         tracks = [_track(t) for t in answer["tracks"] if isinstance(t, dict)] if complete else []
+        self._forced_only(ix, rid, tracks)
         return {"status": "complete" if complete else "incomplete", "tracks": tracks,
-                "languages": [t["lang"] for t in tracks if not t["forced"]] if complete else None,
+                "languages": [t["lang"] for t in tracks if not core.signs_track(t, tracks)] if complete else None,
                 "first_read": answer.get("first_read") is True, "read_from": ref.as_dict()}
+
+    def _forced_only(self, ix: Indexer, rid, tracks: list[dict]) -> None:
+        """One `indexers forced_only` line when a language's only tracks are flagged forced and not named signs: PASS
+        when they count as its subtitles (`core.signs_track` with the list), SKIP when the release pairs a forced
+        track with a full one elsewhere (`paired`). `size` is as the add-on sent it; the rule does not read it."""
+        paired = core.forced_pairs(tracks)
+        sole = [t for t in tracks if t["forced"] and not core.signs_title(t)
+                and core.track_language(t) not in paired + ["zxx"]]
+        if not sole:
+            return
+        verified = not paired
+        self.log.info("indexers", "forced_only", result="PASS" if verified else "SKIP", indexer=ix.name,
+                      release_id=rid, langs=sorted({t["lang"] for t in sole}), verified=verified, paired=paired,
+                      tracks=[{k: t[k] for k in ("id", "lang", "format", "name", "size")} for t in sole],
+                      reason="no language in the release pairs a forced track with a full one: the flag marks the "
+                             "language's whole subtitles" if verified else
+                             f"the release flags {', '.join(paired)} forced next to a full track: its forced tracks "
+                             f"are signs")
 
     def text(self, release: dict, track: dict, budget_s: float | None = None) -> bytes | str | None:
         """One track's text, as the add-on returned it (bytes or str), or None (logged by `call`).

@@ -9,6 +9,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "BrowseModel.js" as Model
 import "ServiceLogic.js" as Logic
+import "HelperLogic.js" as Bound
 
 // Full-screen Browse overlay. Standalone panel contract of
 // Omarchy's plugin host: the host creates this Item on summon, injects
@@ -48,6 +49,15 @@ Item {
   }
 
   property bool opened: false
+
+  // How each of this file's helpers ended (Helper.qml): the Service keeps the viewer's line and writes the
+  // log line. The console has what went wrong too, for a Service from before the update (no `helperReport`).
+  function helperSink(r) {
+    if (r && (r.event !== "end" || !r.ok))
+      console.warn("[omaanime] ui.helper " + JSON.stringify({ helper: r.name, event: r.event, reason: r.reason,
+                                                               tookMs: r.tookMs, bytes: r.bytes }))
+    if (root.service) root.svc.helperReport(r)
+  }
 
   readonly property string pluginId: manifest && manifest.id ? String(manifest.id) : "io.github.asemhub.omaanime"
   readonly property string bin: service && service.bin ? String(service.bin) : ""
@@ -200,7 +210,8 @@ Item {
     if (!report) return
     root.menuWarned[report.key] = true
     var trace = (root.service ? root.svc.newTrace("settings") : "") || ("ui-settings-" + Math.floor(Date.now() / 1000))
-    Quickshell.execDetached(root.logic.logEventLaunch(root.bin, trace, "ui", "settings.menuEmpty", report, "warn"))
+    Quickshell.execDetached(Bound.detached("log-event",
+      root.logic.logEventLaunch(root.bin, trace, "ui", "settings.menuEmpty", report, "warn")))
   }
 
   function settingSource(key) {
@@ -371,6 +382,13 @@ Item {
       it = it.parent
     }
     return false
+  }
+
+  // One line per paste into any field of this overlay (BoundedField's `logSink`): which field, PASS/FAIL/DROP, the
+  // reason, the bytes read and the time it took. Never the text.
+  function fieldLog(data) {
+    if (!root.service) return
+    root.svc.logEvent(root.svc.newTrace("paste"), "ui.field.paste", data)
   }
 
   function revealInSheet(item) {
@@ -629,9 +647,10 @@ Item {
       root.openTrace = trace
       root.svc.logEvent(trace, "browse.open", { view: root.view, mediaId: payload.mediaId || null })
       if (stale && root.bin)
-        Quickshell.execDetached(root.logic.logEventLaunch(root.bin, trace, "ui", "browse.serviceStale",
-                                                         { view: root.view, missing: root.bridge.missing,
-                                                           fix: "omarchy restart shell" }, "warn"))
+        Quickshell.execDetached(Bound.detached("log-event",
+          root.logic.logEventLaunch(root.bin, trace, "ui", "browse.serviceStale",
+                                    { view: root.view, missing: root.bridge.missing, fix: "omarchy restart shell" },
+                                    "warn")))
       root.svc.refreshWatching()
       root.noteRowsShown()
     }
@@ -830,33 +849,33 @@ Item {
     searchList = out
   }
 
-  Process {
+  Helper {
     id: coversProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var r
-        try {
-          r = JSON.parse(this.text)
-        } catch (e) {
-          return
-        }
-        if (!r || typeof r !== "object") return
-        var view = root.coversView
-        if (root.service)
-          root.svc.logEvent(root.openTrace || root.svc.newTrace("browse-covers"), "browse.covers.ms",
-                            { view: view, requested: r.requested || 0, hit: r.hit || 0,
-                              downloaded: r.downloaded || 0, failed: r.failed || 0,
-                              ms: Math.round(Date.now() - root.coversT0) })
-        if (!r.downloaded) return
-        // Something new landed on disk: re-read the same list command (a JSON-cache read plus one
-        // process start) so the rows pick up their paths. The dumbest mechanism that works — no
-        // file watcher, no marker file, no new IPC, and it reuses the code path `r` already uses.
-        if (view === "search") root.mergeSearchCovers(r.media)
-        else if (view === "top") root.loadTop(false)
-        else if (view === "airing") root.loadAiring(false)
-        else if (view === "lists") root.loadLists(false)
-        else if (view === "watching" && root.service) root.svc.refreshWatching()
+    name: "covers"
+    sink: root.helperSink
+    onStreamFinished: {
+      var r
+      try {
+        r = JSON.parse(this.text)
+      } catch (e) {
+        return
       }
+      if (!r || typeof r !== "object") return
+      var view = root.coversView
+      if (root.service)
+        root.svc.logEvent(root.openTrace || root.svc.newTrace("browse-covers"), "browse.covers.ms",
+                          { view: view, requested: r.requested || 0, hit: r.hit || 0,
+                            downloaded: r.downloaded || 0, failed: r.failed || 0,
+                            ms: Math.round(Date.now() - root.coversT0) })
+      if (!r.downloaded) return
+      // Something new landed on disk: re-read the same list command (a JSON-cache read plus one
+      // process start) so the rows pick up their paths. The dumbest mechanism that works — no
+      // file watcher, no marker file, no new IPC, and it reuses the code path `r` already uses.
+      if (view === "search") root.mergeSearchCovers(r.media)
+      else if (view === "top") root.loadTop(false)
+      else if (view === "airing") root.loadAiring(false)
+      else if (view === "lists") root.loadLists(false)
+      else if (view === "watching" && root.service) root.svc.refreshWatching()
     }
   }
 
@@ -1150,8 +1169,15 @@ Item {
   property int startingMediaId: 0
   property int startingEpisode: 1
 
-  Process {
+  Helper {
     id: startProc
+    name: "start"
+    sink: root.helperSink
+    // Cut: the show may or may not have moved to Watching, so both lists are read again; nothing is played.
+    onFailed: function (why) {
+      root.loadLists(true)
+      if (root.service) root.svc.refreshWatching()
+    }
     onExited: function (code) {
       var mediaId = root.startingMediaId
       var episode = root.startingEpisode
@@ -1256,6 +1282,7 @@ Item {
     detailLoading = true
     root.detailT0 = Date.now()
     root.detailProcMediaId = detailMediaId
+    detailProc.cut = ""
     root.logic.cliOn(detailProc, [bin, "media"], [detailMediaId])
     detailProc.running = true
   }
@@ -1314,35 +1341,38 @@ Item {
     watchProc.running = true
   }
 
-  Process {
+  Helper {
     id: detailProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.detailLoading = false
-        var media
-        try {
-          media = JSON.parse(this.text)
-        } catch (e) {
-          root.detailError = "could not read the anime details"
-          return
-        }
-        if (!media || typeof media !== "object" || !media.id) {
-          root.detailError = "could not read the anime details"
-          return
-        }
-        // The same guard `episodesProc` has always had: this process may have been started for a
-        // show the user has already left, and painting its header over the show now open is worse
-        // than painting nothing. `onExited` restarts the load for the show that IS open.
-        if (Number(media.id) !== root.detailMediaId) return
-        root.detailError = ""
-        root.detailMedia = media
-        root.cellIndex = Model.initialCellIndex(Model.episodeCells(media))
-        root.positionOnCursor()
-        if (root.service && root.detailT0 > 0)
-          root.svc.logEvent(root.detailTrace || root.svc.newTrace("browse-detail"),
-                            "browse.detail.ms",
-                            { mediaId: root.detailMediaId, ms: Math.round(Date.now() - root.detailT0) })
+    name: "media"
+    sink: root.helperSink
+    // Why the last read was cut, in the viewer's words ("" when it was not): said in place of the exit code.
+    property string cut: ""
+    onFailed: function (why) { detailProc.cut = why.line }
+    onStreamFinished: {
+      root.detailLoading = false
+      var media
+      try {
+        media = JSON.parse(this.text)
+      } catch (e) {
+        root.detailError = "could not read the anime details"
+        return
       }
+      if (!media || typeof media !== "object" || !media.id) {
+        root.detailError = "could not read the anime details"
+        return
+      }
+      // The same guard `episodesProc` has always had: this process may have been started for a
+      // show the user has already left, and painting its header over the show now open is worse
+      // than painting nothing. `onExited` restarts the load for the show that IS open.
+      if (Number(media.id) !== root.detailMediaId) return
+      root.detailError = ""
+      root.detailMedia = media
+      root.cellIndex = Model.initialCellIndex(Model.episodeCells(media))
+      root.positionOnCursor()
+      if (root.service && root.detailT0 > 0)
+        root.svc.logEvent(root.detailTrace || root.svc.newTrace("browse-detail"),
+                          "browse.detail.ms",
+                          { mediaId: root.detailMediaId, ms: Math.round(Date.now() - root.detailT0) })
     }
     onExited: function (code) {
       root.detailLoading = false
@@ -1354,33 +1384,34 @@ Item {
         root.loadMedia()
         return
       }
-      if (code !== 0 && !root.detailMedia) root.detailError = "omarchy-anime media failed (exit " + code + ")"
+      if (code !== 0 && !root.detailMedia)
+        root.detailError = detailProc.cut !== "" ? detailProc.cut : "omarchy-anime media failed (exit " + code + ")"
     }
   }
 
   // The picture-bearing payload. Text renders from `detailProc` first; this lands later
   // and re-binds the grid. A payload for a show the user has already left is dropped.
-  Process {
+  Helper {
     id: episodesProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var payload
-        try {
-          payload = JSON.parse(this.text)
-        } catch (e) {
-          if (root.service)
-            root.svc.logEvent(root.episodesTrace || root.svc.newTrace("browse-episodes"),
-                              "browse.episodes.parse", { mediaId: root.detailMediaId, error: String(e) })
-          return
-        }
-        if (!payload || typeof payload !== "object" || Number(payload.mediaId) !== root.detailMediaId) return
-        root.detailPayload = payload
-        if (root.detailCells.length > 0 && root.cellIndex >= root.detailCells.length)
-          root.cellIndex = Model.initialCellIndex(root.detailCells)
-        // The grid has just re-bound to a different model (the picture-bearing cells replace the
-        // number-only ones), and a GridView resets its contentY when its model changes.
-        root.positionOnCursor()
+    name: "episodes"
+    sink: root.helperSink
+    onStreamFinished: {
+      var payload
+      try {
+        payload = JSON.parse(this.text)
+      } catch (e) {
+        if (root.service)
+          root.svc.logEvent(root.episodesTrace || root.svc.newTrace("browse-episodes"),
+                            "browse.episodes.parse", { mediaId: root.detailMediaId, error: String(e) })
+        return
       }
+      if (!payload || typeof payload !== "object" || Number(payload.mediaId) !== root.detailMediaId) return
+      root.detailPayload = payload
+      if (root.detailCells.length > 0 && root.cellIndex >= root.detailCells.length)
+        root.cellIndex = Model.initialCellIndex(root.detailCells)
+      // The grid has just re-bound to a different model (the picture-bearing cells replace the
+      // number-only ones), and a GridView resets its contentY when its model changes.
+      root.positionOnCursor()
     }
     // No UI error on a failure here: the number-only grid (from `detailProc`'s instant
     // `Model.episodeCells`) is the designed degradation. This line is the diagnosis —
@@ -1402,32 +1433,36 @@ Item {
     }
   }
 
-  Process {
+  Helper {
     id: pinProc
+    name: "pin"
+    sink: root.helperSink
     property int forMedia: 0
-    stdout: StdioCollector {
-      onStreamFinished: {
-        if (pinProc.forMedia !== root.detailMediaId) return
-        try {
-          var r = JSON.parse(this.text)
-          root.detailPin = r && r.pin ? r.pin : null
-        } catch (e) {
-          root.detailPin = null
-        }
+    onStreamFinished: {
+      if (pinProc.forMedia !== root.detailMediaId) return
+      try {
+        var r = JSON.parse(this.text)
+        root.detailPin = r && r.pin ? r.pin : null
+      } catch (e) {
+        root.detailPin = null
       }
     }
   }
 
-  Process {
+  Helper {
     id: forgetPinProc
+    name: "pin-forget"
+    sink: root.helperSink
     onExited: function () {
       root.loadPin()
       if (root.pickerOpen && root.service) root.svc.loadReleases(root.pickerMediaId, root.pickerEpisode, false)
     }
   }
 
-  Process {
+  Helper {
     id: watchProc
+    name: "set-watching"
+    sink: root.helperSink
     onExited: function () {
       root.settingWatching = false
       root.loadDetail()
@@ -1453,73 +1488,75 @@ Item {
     }
   }
 
-  Process {
+  Helper {
     id: refreshProc
+    name: "refresh"
+    sink: root.helperSink
     onExited: function () { if (root.service) root.svc.refreshWatching() }
   }
 
-  Process {
+  Helper {
     id: listsProc
+    name: "lists"
+    sink: root.helperSink
     // The status this read is for: `listStatus` may change while it runs.
     property string status: ""
     // Set by an AniList account change while this read runs: its answer is the old account's.
     property bool superseded: false
-    stdout: StdioCollector {
-      onStreamFinished: {
-        if (listsProc.superseded) return
-        root.listsLoading = false
-        var list = null
-        try {
-          list = JSON.parse(this.text)
-        } catch (e) {
-          list = null
-        }
-        var failure = root.logic.listFailure(list, listsProc.status)
-        if (failure) {
-          // Signed out or a refused token: every status's rows go, they belong to an account this
-          // side can no longer read. A network failure keeps what loaded.
-          if (root.logic.listFailureDropsRows(failure)) {
-            root.listsByStatus = ({})
-            root.listsSaved = ({})
-          }
-          if (root.service && (!root.listsFailure || root.listsFailure.state !== failure.state))
-            root.svc.logEvent(root.svc.newTrace("browse-lists"), "ui.list.state",
-                              { view: "lists", status: listsProc.status, state: failure.state,
-                                cliStage: failure.stage, reason: failure.reason, cliTrace: failure.trace,
-                                error: failure.error, dropsRows: root.logic.listFailureDropsRows(failure) })
-          root.listsFailure = failure
-          return
-        }
-        // A fresh list, or the saved one AniList's outage answered with: its rows show either way.
-        var rows = root.logic.listAnswerRows(list)
-        var saved = root.logic.listAnswerStale(list)
-        var was = root.listsSaved[listsProc.status] || null
-        var shown = root.listsByStatus[listsProc.status]
-        // A list answers the failure that applies to its status: its own, or a sign-in state.
-        var failed = root.logic.listFailureFor(root.listsFailure, listsProc.status)
-        // Logged once per change, as Continue Watching's is: out of a failure, or into or out of the saved list.
-        var from = failed ? root.listsFailure.state
-                 : !!saved === !!was ? ""
-                 : was ? "saved" : !Model.isList(shown) ? "loading" : shown.length > 0 ? "ok" : "empty"
-        if (from && root.service)
-          root.svc.logEvent(root.svc.newTrace("browse-lists"), "ui.list.state",
-                            { view: "lists", status: listsProc.status,
-                              state: saved ? "saved" : rows.length > 0 ? "ok" : "empty", from: from,
-                              count: rows.length, savedAt: saved ? saved.savedAt : 0,
-                              savedReason: saved ? saved.reason : "" })
-        if (failed) root.listsFailure = null
-        var next = ({})
-        for (var k in root.listsByStatus) next[k] = root.listsByStatus[k]
-        next[listsProc.status] = rows
-        root.listsByStatus = next
-        var marks = ({})
-        for (var m in root.listsSaved) marks[m] = root.listsSaved[m]
-        if (saved) marks[listsProc.status] = saved
-        else delete marks[listsProc.status]
-        root.listsSaved = marks
-        if (listsProc.status === root.listStatus && root.selLists >= rows.length) root.selLists = 0
-        root.warmListCovers()
+    onStreamFinished: {
+      if (listsProc.superseded) return
+      root.listsLoading = false
+      var list = null
+      try {
+        list = JSON.parse(this.text)
+      } catch (e) {
+        list = null
       }
+      var failure = root.logic.listFailure(list, listsProc.status)
+      if (failure) {
+        // Signed out or a refused token: every status's rows go, they belong to an account this
+        // side can no longer read. A network failure keeps what loaded.
+        if (root.logic.listFailureDropsRows(failure)) {
+          root.listsByStatus = ({})
+          root.listsSaved = ({})
+        }
+        if (root.service && (!root.listsFailure || root.listsFailure.state !== failure.state))
+          root.svc.logEvent(root.svc.newTrace("browse-lists"), "ui.list.state",
+                            { view: "lists", status: listsProc.status, state: failure.state,
+                              cliStage: failure.stage, reason: failure.reason, cliTrace: failure.trace,
+                              error: failure.error, dropsRows: root.logic.listFailureDropsRows(failure) })
+        root.listsFailure = failure
+        return
+      }
+      // A fresh list, or the saved one AniList's outage answered with: its rows show either way.
+      var rows = root.logic.listAnswerRows(list)
+      var saved = root.logic.listAnswerStale(list)
+      var was = root.listsSaved[listsProc.status] || null
+      var shown = root.listsByStatus[listsProc.status]
+      // A list answers the failure that applies to its status: its own, or a sign-in state.
+      var failed = root.logic.listFailureFor(root.listsFailure, listsProc.status)
+      // Logged once per change, as Continue Watching's is: out of a failure, or into or out of the saved list.
+      var from = failed ? root.listsFailure.state
+               : !!saved === !!was ? ""
+               : was ? "saved" : !Model.isList(shown) ? "loading" : shown.length > 0 ? "ok" : "empty"
+      if (from && root.service)
+        root.svc.logEvent(root.svc.newTrace("browse-lists"), "ui.list.state",
+                          { view: "lists", status: listsProc.status,
+                            state: saved ? "saved" : rows.length > 0 ? "ok" : "empty", from: from,
+                            count: rows.length, savedAt: saved ? saved.savedAt : 0,
+                            savedReason: saved ? saved.reason : "" })
+      if (failed) root.listsFailure = null
+      var next = ({})
+      for (var k in root.listsByStatus) next[k] = root.listsByStatus[k]
+      next[listsProc.status] = rows
+      root.listsByStatus = next
+      var marks = ({})
+      for (var m in root.listsSaved) marks[m] = root.listsSaved[m]
+      if (saved) marks[listsProc.status] = saved
+      else delete marks[listsProc.status]
+      root.listsSaved = marks
+      if (listsProc.status === root.listStatus && root.selLists >= rows.length) root.selLists = 0
+      root.warmListCovers()
     }
     onExited: function (code) {
       if (code !== 0) root.listsLoading = false
@@ -1529,72 +1566,74 @@ Item {
     }
   }
 
-  Process {
+  Helper {
     id: topProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.topLoading = false
-        var list
-        try {
-          list = JSON.parse(this.text)
-        } catch (e) {
-          return
-        }
-        var answer = root.tabAnswer("top", list)
-        if (!answer) return
-        root.topSaved = answer.saved
-        root.topList = answer.rows
-        root.topLoaded = true
-        if (root.selTop >= answer.rows.length) root.selTop = 0
-        root.warmCovers("top")
+    name: "top"
+    sink: root.helperSink
+    onStreamFinished: {
+      root.topLoading = false
+      var list
+      try {
+        list = JSON.parse(this.text)
+      } catch (e) {
+        return
       }
+      var answer = root.tabAnswer("top", list)
+      if (!answer) return
+      root.topSaved = answer.saved
+      root.topList = answer.rows
+      root.topLoaded = true
+      if (root.selTop >= answer.rows.length) root.selTop = 0
+      root.warmCovers("top")
     }
     onExited: function (code) { if (code !== 0) root.topLoading = false }
   }
 
-  Process {
+  Helper {
     id: airingProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.airingLoading = false
-        var list
-        try {
-          list = JSON.parse(this.text)
-        } catch (e) {
-          return
-        }
-        var answer = root.tabAnswer("airing", list)
-        if (!answer) return
-        root.airingSaved = answer.saved
-        root.airingList = answer.rows
-        root.airingLoaded = true
-        if (root.selAiring >= answer.rows.length) root.selAiring = 0
-        root.warmCovers("airing")
+    name: "airing"
+    sink: root.helperSink
+    onStreamFinished: {
+      root.airingLoading = false
+      var list
+      try {
+        list = JSON.parse(this.text)
+      } catch (e) {
+        return
       }
+      var answer = root.tabAnswer("airing", list)
+      if (!answer) return
+      root.airingSaved = answer.saved
+      root.airingList = answer.rows
+      root.airingLoaded = true
+      if (root.selAiring >= answer.rows.length) root.selAiring = 0
+      root.warmCovers("airing")
     }
     onExited: function (code) { if (code !== 0) root.airingLoading = false }
   }
 
-  Process {
+  Helper {
     id: searchProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        // Stale answers are dropped here, not in onExited: a cancelled process still finishes
-        // its stream, and a slower earlier query must never overwrite a newer one.
-        if (root.searchExpectedStop || root.searchInFlight !== root.searchSerial) return
-        root.searchLoading = false
-        var list
-        try {
-          list = JSON.parse(this.text)
-        } catch (e) {
-          root.searchList = []
-          return
-        }
-        root.searchList = Model.isList(list) ? list : []
-        root.selSearch = 0
-        root.warmCovers("search")
+    name: "search"
+    sink: root.helperSink
+    onStreamFinished: {
+      // Stale answers are dropped here, not in onExited: a cancelled process still finishes
+      // its stream, and a slower earlier query must never overwrite a newer one.
+      if (root.searchExpectedStop || root.searchInFlight !== root.searchSerial) return
+      root.searchLoading = false
+      var list
+      try {
+        list = JSON.parse(this.text)
+      } catch (e) {
+        root.searchList = []
+        return
       }
+      root.searchList = Model.isList(list) ? list : []
+      root.selSearch = 0
+      root.warmCovers("search")
     }
+    // Cut, with no newer query waiting: the box stops saying it is searching (the line is the Service's notice).
+    onFailed: function (why) { if (!root.searchQueued) root.searchLoading = false }
     onExited: function () {
       if (!root.searchQueued) return
       root.searchQueued = false
@@ -2155,17 +2194,20 @@ Item {
           }
 
           // Search box, only on the Search tab. `/` from any view lands here.
-          TextField {
+          BoundedField {
             id: searchField
             width: parent.width
             visible: root.view === "search"
             placeholderText: "Search AniList…"
             foreground: root.foreground
             accent: Commons.Color.accent
+            name: "search"
+            maximumLength: 200
+            live: root.opened
+            logSink: root.fieldLog
             onTextChanged: if (root.view === "search") searchDebounce.restart()
 
-            Keys.priority: Keys.BeforeItem
-            Keys.onPressed: function (event) {
+            keyFilter: function (event) {
               switch (event.key) {
               case Qt.Key_Escape:
                 // Escape in the field hands the keyboard back to the list; a second Escape closes.
@@ -2376,16 +2418,19 @@ Item {
           }
 
           // `/` lands here; Enter searches the words, Escape hands the keyboard back to the list.
-          TextField {
+          BoundedField {
             id: pickerField
             width: parent.width
             visible: Model.pickerOffersWords(root.pickerData) && (activeFocus || text !== "")
             placeholderText: "Search your indexers with your own words…"
             foreground: root.foreground
             accent: Commons.Color.accent
+            name: "picker-words"
+            maximumLength: 200
+            live: root.opened
+            logSink: root.fieldLog
 
-            Keys.priority: Keys.BeforeItem
-            Keys.onPressed: function (event) {
+            keyFilter: function (event) {
               switch (event.key) {
               case Qt.Key_Escape:
                 pickerField.text = ""
@@ -3349,7 +3394,7 @@ Item {
 
           // Escape from inside a control still closes the window: unhandled keys bubble up the focus
           // chain to this ancestor, which settingsKeys no longer sees once a control has focus.
-          // PageUp/PageDown/Home/End scroll, because a SpinBox eats Up/Down and there is no
+          // PageUp/PageDown/Home/End scroll, because a number field takes Up/Down and there is no
           // guarantee of a pointer.
           Keys.onPressed: function (event) {
             switch (event.key) {
@@ -3675,7 +3720,7 @@ Item {
                         Quickshell.execDetached(["xdg-open", String(acctRow.state.signInUrl)])
                     }
 
-                    TextField {
+                    BoundedField {
                       id: tokenField
                       anchors.verticalCenter: parent.verticalCenter
                       // Measured from the buttons rather than a guessed constant: a hardcoded
@@ -3683,11 +3728,15 @@ Item {
                       width: Math.max(Style.space(80), parent.width - openPage.width - saveToken.width
                                       - clearClip.width - Style.space(30))
                       placeholderText: "paste the token"
-                      // Dots, not characters — and the value is never read into any log statement.
-                      echoMode: TextInput.Password
+                      // Dots, not characters: the value is `secret`, held outside any text item, and is never
+                      // read into any log statement.
+                      password: true
                       foreground: root.foreground
                       accent: Commons.Color.accent
-                      font.family: root.fontFamily
+                      fontFamily: root.fontFamily
+                      name: "token"
+                      live: root.opened
+                      logSink: root.fieldLog
                       onAccepted: saveToken.clicked()
                     }
 
@@ -3697,23 +3746,23 @@ Item {
                       focusable: true
                       text: "Save"
                       bordered: true
-                      enabled: tokenField.text.length > 0
+                      enabled: tokenField.secret.length > 0
                       opacity: enabled ? 1 : 0.35
                       foreground: root.foreground
                       accent: Commons.Color.accent
                       fontFamily: root.fontFamily
                       fontSize: Style.font.caption
                       onClicked: {
-                        if (tokenField.text.length === 0 || !root.service) return
+                        if (tokenField.secret.length === 0 || !root.service) return
                         // Cleared only once the Service took it: a refused token stays for the next Save.
-                        var taken = root.svc.signIn(acctRow.provider, tokenField.text)
+                        var taken = root.svc.signIn(acctRow.provider, tokenField.secret)
                         if (taken !== true) {
                           // The waiting note is for a busy refusal only; the Service says any other reason itself.
                           root.signInWaiting = taken === "busy" ? acctRow.provider : ""
                           return
                         }
                         root.signInWaiting = ""
-                        tokenField.text = ""            // consumed; gone from the field at once
+                        tokenField.clear()              // consumed; gone from the field at once
                         root.signingIn = ""
                         root.torboxPaste = false
                       }
@@ -3865,7 +3914,7 @@ Item {
                       if (root.service && "torznabAnswer" in root.service) root.service.torznabAnswer = null
                       root.torznabConfirm = ""
                       torznabUrlField.text = String(torznabOffer.modelData.address)
-                      torznabKeyField.text = ""
+                      torznabKeyField.clear()
                       root.torznabAdding = true
                       Qt.callLater(function () { torznabKeyField.forceActiveFocus() })
                     }
@@ -3880,7 +3929,7 @@ Item {
                 spacing: Style.space(6)
                 visible: root.torznabAdding
 
-                TextField {
+                BoundedField {
                   id: torznabUrlField
                   anchors.verticalCenter: parent.verticalCenter
                   width: Math.max(Style.space(80), (parent.width - torznabSave.width - torznabCancel.width
@@ -3888,21 +3937,28 @@ Item {
                   placeholderText: "http://host:9696, or a Torznab feed URL"
                   foreground: root.foreground
                   accent: Commons.Color.accent
-                  font.family: root.fontFamily
+                  fontFamily: root.fontFamily
+                  name: "torznab-address"
+                  live: root.opened
+                  logSink: root.fieldLog
                   onAccepted: torznabKeyField.forceActiveFocus()
                 }
 
-                TextField {
+                BoundedField {
                   id: torznabKeyField
                   anchors.verticalCenter: parent.verticalCenter
                   width: Math.max(Style.space(60), parent.width - torznabUrlField.width - torznabSave.width
                                   - torznabCancel.width - Style.space(24))
                   placeholderText: "API key"
-                  // Dots, not characters — and the value is never read into any log statement.
-                  echoMode: TextInput.Password
+                  // Dots, not characters: the value is `secret`, held outside any text item, and is never
+                  // read into any log statement.
+                  password: true
                   foreground: root.foreground
                   accent: Commons.Color.accent
-                  font.family: root.fontFamily
+                  fontFamily: root.fontFamily
+                  name: "torznab-key"
+                  live: root.opened
+                  logSink: root.fieldLog
                   onAccepted: torznabSave.clicked()
                 }
 
@@ -3920,9 +3976,9 @@ Item {
                   fontSize: Style.font.caption
                   onClicked: {
                     if (!enabled || !root.service) return
-                    if (root.svc.addTorznab(torznabUrlField.text, torznabKeyField.text)) {
-                      torznabKeyField.text = ""       // consumed; gone from the field at once
-                      torznabUrlField.text = ""
+                    if (root.svc.addTorznab(torznabUrlField.text, torznabKeyField.secret)) {
+                      torznabKeyField.clear()       // consumed; gone from the field at once
+                      torznabUrlField.clear()
                       root.torznabAdding = false
                     }
                   }
@@ -3938,8 +3994,8 @@ Item {
                   fontFamily: root.fontFamily
                   fontSize: Style.font.caption
                   onClicked: {
-                    torznabKeyField.text = ""
-                    torznabUrlField.text = ""
+                    torznabKeyField.clear()
+                    torznabUrlField.clear()
                     root.torznabAdding = false
                   }
                 }
@@ -4218,7 +4274,7 @@ Item {
                   // One control per schema type. `boolean` is a Toggle (stateless — it emits
                   // clicked() and we flip the value ourselves); anything with `options` is a
                   // ButtonGroup up to three choices and a Dropdown beyond that; a bare `integer` is
-                  // a NumberField bounded by the schema's own min/max/step; a bare `string` is a
+                  // a number field bounded by the schema's own min/max/step; a bare `string` is a
                   // text field.
                   Loader {
                     width: parent.width
@@ -4411,6 +4467,8 @@ Item {
               foreground: root.foreground
               dim: root.dim
               fontFamily: root.fontFamily
+              live: root.opened
+              logSink: root.fieldLog
               readonly property var shape: Model.listRowShape(String(listCol.row.key || ""))
               placeholder: shape.placeholder
               addLabel: shape.addLabel
@@ -4553,9 +4611,21 @@ Item {
             readonly property var unit: root.byteUnitOf(String(numberCol.row.key || ""))
             readonly property real factor: numberCol.unit ? Number(numberCol.unit.factor) : 1
 
-            NumberField {
-              label: String(numberCol.row.label || numberCol.row.key || "")
-                     + (numberCol.unit ? " — " + String(numberCol.unit.label) : "")
+            Text {
+              text: String(numberCol.row.label || numberCol.row.key || "")
+                    + (numberCol.unit ? " — " + String(numberCol.unit.label) : "")
+              textFormat: Text.PlainText
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            // Up and Down step it, Enter and leaving the field commit it, clamped into the schema's range.
+            BoundedField {
+              numeric: true
+              name: "number"
+              live: root.opened
+              logSink: root.fieldLog
               from: numberCol.row.min === undefined ? 0
                     : (numberCol.unit ? Model.bytesToUnit(numberCol.row.min, numberCol.factor)
                                       : Number(numberCol.row.min))
@@ -4604,8 +4674,12 @@ Item {
               font.pixelSize: Style.font.bodySmall
             }
 
-            TextField {
+            BoundedField {
               id: valueField
+              name: "text-setting"
+              maximumLength: 200
+              live: root.opened
+              logSink: root.fieldLog
               width: Math.min(Style.space(320), parent.width)
               text: String(root.settingValue(String(parent.row.key || "")) || "")
               // Empty is a setting, not a gap: the font follows the subtitle language.

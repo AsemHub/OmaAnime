@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import shutil
 from typing import NamedTuple
 import subprocess
 import time
@@ -1482,11 +1483,56 @@ def check_stream(log: Log, component: str, url, **data) -> None:
                      "the next release is tried", **refused, **data)
 
 
-# What the probe's concat script may open. The script itself comes in over `pipe`; the stream over http(s).
-# FFmpeg's only proxy is an `http://` value of `http_proxy` (libavformat http.c and tls.c): an http URL reaches it over
-# `tcp`, an https one tunnels through `httpproxy`. It never reads `https_proxy`, `all_proxy` or a `socks5://` value,
-# so no proxy setup probes differently from the argv form. Not `file`: the script names nothing on this machine.
-PROBE_PROTOCOLS = "pipe,http,https,tcp,tls,httpproxy"
+# What the probe's concat script may open. The script itself comes in over `pipe`; the stream over https only.
+# FFmpeg's only proxy is an `http://` value of `http_proxy` (libavformat http.c and tls.c): an https URL tunnels
+# through `httpproxy`. It never reads `https_proxy`, `all_proxy` or a `socks5://` value, so no proxy setup probes
+# differently from the argv form. Not `file`: the script names nothing on this machine. Not `http`: a stream
+# link carries the account key, and a plain `http://` link, or a redirect to one, would send it in the clear. FFmpeg
+# 9.0 checks a redirect's scheme against this list (http.c, "Protocol 'http' not on whitelist"); 8.0.1 does not, and
+# follows a verified https server's redirect to `http://` inside the same `https` open, over `tcp`, which `tls` needs
+# (measured on both).
+PROBE_PROTOCOLS = "pipe,https,tcp,tls,httpproxy"
+
+# The option that makes FFmpeg's TLS check the server's certificate and its host name, as the probe's concat script
+# names it. Its default is off up to FFmpeg 8.x (`tls.h`, `TLS_VERIFY_DEFAULT` under `FF_API_NO_DEFAULT_TLS_VERIFY`)
+# and on from 9.0, so the script always sets it.
+PROBE_TLS_OPTION = "tls_verify"
+
+# ffprobe path -> whether it knows `PROBE_TLS_OPTION`, asked once per process (about 50 ms).
+_PROBE_VERIFIES: dict = {}
+
+
+def probe_verifies(log: Log, exe: str) -> bool:
+    """Whether the ffprobe at `exe` can check a certificate: its TLS options (`ffprobe -h protocol=tls`) list
+    `tls_verify`. Asked before any probe, because the concat demuxer only warns about an option nothing took
+    (`concatdec.c`, "Unused options") after the request, key included, has been sent. The answer is kept per path:
+    the probe then runs that same file."""
+    if exe not in _PROBE_VERIFIES:
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run([exe, "-v", "error", "-h", "protocol=tls"], capture_output=True, text=True,
+                                  timeout=10)
+            listed = any(line.split()[:1] == ["-" + PROBE_TLS_OPTION] for line in proc.stdout.splitlines())
+            detail = {"rc": proc.returncode}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            listed, detail = False, {"error": f"{type(exc).__name__}: {exc}"[:200]}
+        _PROBE_VERIFIES[exe] = listed
+        log.info("verify.ffprobe", "tls", result="PASS" if listed else "FAIL", ms=(time.monotonic() - t0) * 1000,
+                 option=PROBE_TLS_OPTION, listed=listed, **detail)
+    return _PROBE_VERIFIES[exe]
+
+
+def probe_tls_refusal(stderr: str) -> str | None:
+    """FFmpeg's refusal of a server's certificate in a failed probe's stderr, else None: its `[tls @ …]` line that
+    names a certificate, without the address prefix. GnuTLS's words, measured on 8.0.1 and 9.0.2: `Peer certificate
+    failed verification`, `The certificate's owner does not match hostname <host>`. Never a line with a URL: the
+    concat line beside it carries the link."""
+    for line in stderr.splitlines():
+        head, _, text = line.strip().partition("] ")
+        if (head.startswith("[tls @") and "certificate" in text.lower() and "?" not in text
+                and "token" not in text.lower()):
+            return text[:200]
+    return None
 
 
 def _concat_token(text: str) -> str:
@@ -1505,6 +1551,11 @@ def probe_tracks(log: Log, url: str, timeout: int = 25, audio_sink: list | None 
     one-file concat script (man ffmpeg-formats, "concat"): `-safe 0` lets a `file` be a URL, `option` passes the user
     agent to that file's open, and the file is opened under `-protocol_whitelist`.
 
+    The server's certificate is checked before the link is sent: the script sets `tls_verify` for the file's
+    open, which FFmpeg carries to every TLS connection of it, a redirect's and a seek's included (http.c keeps the
+    options it did not take and hands them to each connection). An ffprobe that does not know the option is not
+    given the link (`probe_verifies`); a refused certificate is one `verify.ffprobe certificate` line.
+
     Measured 2026-09-15, live, in the argv form: 0.9 s on a TorBox CDN link. Measured 2026-10-18, offline, against a
     loopback Range server at 20 MB/s: the stdin form reads the same languages on MKV and MP4 (its index first or last)
     with the same requests; about 9 % slower than the argv form on a 77 MB MKV (1.58 s against 1.46 s), within noise
@@ -1515,8 +1566,21 @@ def probe_tracks(log: Log, url: str, timeout: int = 25, audio_sink: list | None 
         log.warn("verify.ffprobe", "refused", result="FAIL", reason="control character in the stream URL",
                  suggest="the release is not probed; its languages stay unknown")
         return None
-    script = f"ffconcat version 1.0\nfile {_concat_token(url)}\noption user_agent {_concat_token(USER_AGENT)}\n"
-    cmd = ["ffprobe", "-v", "error", "-f", "concat", "-safe", "0", "-protocol_whitelist", PROBE_PROTOCOLS,
+    exe = shutil.which("ffprobe")
+    if exe is None:
+        log.warn("verify.ffprobe", "missing", result="FAIL", suggest="install ffmpeg (provides ffprobe)")
+        return None
+    if not probe_verifies(log, exe):
+        log.warn("verify.ffprobe", "unverified", result="FAIL", option=PROBE_TLS_OPTION,
+                 reason="this ffprobe cannot check the stream server's certificate, and the link carries the "
+                        "account key",
+                 suggest="the release is not probed and plays unprobed; `ffprobe -h protocol=tls` must list "
+                         "`tls_verify`: install an FFmpeg built with GnuTLS (5.0 or later) or with OpenSSL (8.0 or "
+                         "later); `ffprobe -version` names the library")
+        return None
+    script = (f"ffconcat version 1.0\nfile {_concat_token(url)}\noption user_agent {_concat_token(USER_AGENT)}\n"
+              f"option {PROBE_TLS_OPTION} 1\n")
+    cmd = [exe, "-v", "error", "-f", "concat", "-safe", "0", "-protocol_whitelist", PROBE_PROTOCOLS,
            "-show_entries", "stream=index,codec_type:stream_tags=language,title", "-of", "json", "-i", "pipe:0"]
     try:
         proc = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=timeout)
@@ -1530,6 +1594,16 @@ def probe_tracks(log: Log, url: str, timeout: int = 25, audio_sink: list | None 
         # The concat form prints the URL before the reason (`Impossible to open '<url>'` / `pipe:0: <reason>`), so a
         # TorBox-length URL can push the reason past `err`'s cut: the last line is kept whole as `cause`.
         lines = proc.stderr.strip().splitlines()
+        certificate = probe_tls_refusal(proc.stderr)
+        if certificate:
+            log.warn("verify.ffprobe", "certificate", result="FAIL", ms=(time.monotonic() - t0) * 1000,
+                     rc=proc.returncode, host=link_host(url), certificate=certificate,
+                     suggest="ffprobe refused the certificate of the stream host (`host`, or a host it redirected "
+                             "to) before sending the link; the release plays unprobed and the player checks the "
+                             "certificate again. A network that intercepts https, a wrong system clock, a missing "
+                             "CA store (`ca-certificates`), or an FFmpeg before 8.0 built with OpenSSL (it reads no "
+                             "system CA store, so it refuses every host: `ffprobe -version`) cause it")
+            return None
         log.warn("verify.ffprobe", "probe", result="FAIL", ms=(time.monotonic() - t0) * 1000, rc=proc.returncode,
                  cause=(lines[-1] if lines else "")[:200], err=proc.stderr.strip()[:200],
                  suggest="the release plays unprobed; `cause` and `err` are ffprobe's own words (the concat `option` "

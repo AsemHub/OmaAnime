@@ -346,9 +346,12 @@ check on them.
 **`subtitle_tracks(ctx, query)`**: `query.release_id` is the `id` you gave the release (`query.info_hash`
 and `query.title` are there too). It returns `{"tracks": [...], "complete": bool, "first_read": bool}`.
 A track is `{"id", "lang", "format", "name", "default", "forced", "size", "url"}`: `lang` an ISO 639-2
-code, `format` `ASS`, `SSA` or `SRT` (others are listed but never used), `forced` a signs-only track
-(its language does not count), `url` where its text is (a track without one counts for its language
-but is never fetched). `"complete": False` means the index has not read the release yet: its
+code, `format` `ASS`, `SSA` or `SRT` (others are listed but never used), `forced` the track's forced flag,
+`url` where its text is (a track without one counts for its language but is never fetched). A track whose
+`name` says signs, songs or forced, such as `English (Signs)`, does not count for its language. A forced
+track does not count either when the release also has a forced track next to a full one in some language
+(that release uses the flag for signs), or when it is tagged `zxx`; otherwise it does (a release whose only
+English track is flagged forced). `"complete": False` means the index has not read the release yet: its
 languages are unknown, not absent. `"first_read": True` means this is the first time your add-on read
 this release; only then do its languages count toward what the plugin learns about the group, so read
 each release once and keep it (in `ctx.cache_dir`). A release read with no track is `"tracks": []`.

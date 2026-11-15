@@ -426,8 +426,11 @@ def spec_text(cmd: str = README_CMD, folder: str = README_DIR, width: int = 100)
         para("- subtitle_tracks(ctx, query): query.release_id is the id you gave the release (query.info_hash and "
              "query.title are there too). It returns {\"tracks\": [...], \"complete\": bool, \"first_read\": "
              "bool}. A track is {\"id\", \"lang\", \"format\", \"name\", \"default\", \"forced\", \"size\", "
-             "\"url\"}: lang an ISO 639-2 code, format ASS, SSA or SRT, forced a signs-only track, url where its "
-             "text is. complete False means the index has not read the release yet. first_read True means this is "
+             "\"url\"}: lang an ISO 639-2 code, format ASS, SSA or SRT, forced the track's forced flag, url where "
+             "its text is. A track whose name says signs, songs or forced, such as English (Signs), does not count "
+             "for its language; nor does a forced one when the release also has a forced track next to a full one "
+             "in some language or it is tagged zxx, else it does. complete "
+             "False means the index has not read the release yet. first_read True means this is "
              "the first time your add-on read this release: read each release once and keep it in ctx.cache_dir."),
         para(f"- subtitle_text(ctx, query): query.release_id, and query.track as subtitle_tracks listed it. It "
              f"returns the track's text as bytes or str, at most {text_cap} MiB."),

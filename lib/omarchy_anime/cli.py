@@ -4789,6 +4789,15 @@ def play_stream(args, log: Log, settings: dict, status: playstate.PlayStatus, mp
             on_from = source
             break
     found_by = {"on_from": on_from, **({"id_error": id_error} if id_error else {})}
+    # The signs tracks (`signs_track` with the list), which the pick never takes, and whether mpv's own track is one
+    # of them (a default+forced signs track is what mpv starts on); `forced_whole` names the forced tracks the list
+    # reads as a language's whole subtitles (no language in it pairs a forced track with a full one).
+    signs = [t.get("id") for t in subs if signs_track(t, subs)]
+    if signs:
+        found_by.update(signs=signs, on_signs=bool(on is not None and signs_track(on, subs)))
+    whole = [t.get("id") for t in subs if t.get("forced") and not signs_track(t, subs)]
+    if whole:
+        found_by.update(forced_whole=whole)
     # The second language (`subtitleFallbackLanguage`, the one the ranking rewarded) chooses the track when no track
     # has the viewer's, by the same steps. `off` leaves mpv's own choice.
     second = fallback_language(settings)
@@ -5095,17 +5104,28 @@ def pick_sub_track(subs: list[dict], on: dict | None, lang: str, variant: str | 
                    second: str | None = None, second_variant: str | None = None):
     """The subtitle track to show: for the viewer's language `lang`, the chosen `variant` (skipped when
     none), a bare tag, any other region or script of it, then an untagged (or `und`) track whose title names it; then
-    the second language the same way. A track tagged with another language is not the viewer's by its title. Several
-    tracks at one step: mpv's own (`on`) if it is one of them, else the first in track order.
+    the second language the same way. A track tagged with another language is not the viewer's by its title.
+    A signs track (`signs_track` with `subs`: titled signs/songs/forced, or flagged forced in a list that pairs a
+    forced track with a full one) is never shown: a language whose tracks are all signs is a miss, and the second
+    language, then a side-load, may have the subtitles. A language's only track flagged forced in a list that pairs
+    none is its whole subtitles and is shown, after every step's full tracks. Several tracks at one step: mpv's own
+    (`on`) if it is one of them, else the first in track order; so a full track beats `on` when `on` is the signs one.
     Returns (track, step, the table language it answers), or (None, None, None) when no track has either."""
     for code, var in ((lang, variant), (second, second_variant)):
         if not code:
             continue
+        steps = []
         for step in (*(s for s in TRACK_STEPS if s != "exact" or var), "title"):
             found = [t for t in subs if (untagged(t) and track_title_names(t.get("title"), code) if step == "title"
                                          else tag_step(t.get("lang"), code, var) == step)]
-            if found:
-                return (on if on in found else found[0]), step, code
+            steps.append((step, found))
+        # Full tracks first by every step (an untagged one found by its title too), then a forced one the list reads
+        # as its language's whole subtitles.
+        for usable in (lambda t: not signs_track(t), lambda t: not signs_track(t, subs)):
+            for step, found in steps:
+                found = [t for t in found if usable(t)]
+                if found:
+                    return (on if on in found else found[0]), step, code
     return None, None, None
 
 

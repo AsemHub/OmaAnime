@@ -1828,7 +1828,6 @@ def maybe_prune(log: Log | None = None) -> dict | None:
 # ----------------------------------------------------------------------------- the reference and the player
 
 REFERENCE_LANG_ORDER = ("eng", "spa", "por", "fre", "ger", "ita")
-_SIGNS = re.compile(r"sign|song|karaoke|forced|lyrics", re.I)
 
 
 def reference_from_releases(log: Log, track_source, releases: list[dict]) -> tuple[list[float] | None, dict]:
@@ -1845,8 +1844,8 @@ def reference_from_releases(log: Log, track_source, releases: list[dict]) -> tup
             log.warn("extsubs.reference", "tracks", result="SKIP", **who,
                      suggest="no loaded indexer add-on offers subtitle tracks for this release")
             continue
-        usable = [t for t in rec["tracks"] if t.get("url") and not t.get("forced")
-                  and (t.get("format") or "").upper() in SUBTITLE_FORMATS and not _SIGNS.search(t.get("name") or "")]
+        usable = [t for t in rec["tracks"] if t.get("url") and not core.signs_track(t, rec["tracks"])
+                  and (t.get("format") or "").upper() in SUBTITLE_FORMATS]
         usable.sort(key=lambda t: (REFERENCE_LANG_ORDER.index(normalize_lang(t.get("lang")))
                                    if normalize_lang(t.get("lang")) in REFERENCE_LANG_ORDER else 99))
         best, best_cues = None, []

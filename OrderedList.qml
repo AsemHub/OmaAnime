@@ -29,6 +29,10 @@ Column {
   property var validator: null
   property string addLabel: "Add"
   property string placeholder: ""
+  // Handed on to the rows' fields (BoundedField): false while the sheet's panel is closed, and where a paste's
+  // one log line goes.
+  property bool live: true
+  property var logSink: null
 
   property color foreground: Commons.Color.foreground
   property color dim: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.55)
@@ -129,7 +133,7 @@ Column {
         elide: Text.ElideRight
       }
 
-      TextField {
+      BoundedField {
         id: field
         anchors.verticalCenter: parent.verticalCenter
         visible: !root.fixed
@@ -138,7 +142,11 @@ Column {
         placeholderText: root.placeholder
         foreground: root.foreground
         accent: Commons.Color.accent
-        font.family: root.fontFamily
+        fontFamily: root.fontFamily
+        name: "list-row"
+        maximumLength: 512
+        live: root.live
+        logSink: root.logSink
         // Committed on Enter and on losing focus, never per keystroke: every keystroke would be a
         // shell.json write, and half a hostname is not a hostname.
         onAccepted: if (root.accepts(text)) root.setAt(entry.index, text); else text = String(entry.modelData)
@@ -194,13 +202,17 @@ Column {
     spacing: Style.space(6)
     visible: !root.fixed
 
-    TextField {
+    BoundedField {
       id: adder
       width: root.width - Style.space(96)
       placeholderText: root.placeholder
       foreground: root.foreground
       accent: Commons.Color.accent
-      font.family: root.fontFamily
+      fontFamily: root.fontFamily
+      name: "list-add"
+      maximumLength: 512
+      live: root.live
+      logSink: root.logSink
       onAccepted: {
         if (!root.accepts(text)) return
         var next = root.current.slice()

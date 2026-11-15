@@ -1427,6 +1427,7 @@ var SERVICE_FUNCTIONS = {
   copyTrace: "",
   errorDetail: "",
   errorHeadline: "",
+  helperReport: undefined,         // a Service without it keeps no line for a cut helper: the console has it
   loadAccounts: undefined,
   loadReleases: undefined,
   logEvent: undefined,
