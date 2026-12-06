@@ -9,11 +9,13 @@ the README's [Install](../README.md#install).
 
 - **Omarchy 4.0.3 or later** — Quickshell 0.3.1 shell, Hyprland with the Lua config
 - **mpv** (tested on 0.41), **socat**, **ffprobe** (ffmpeg) — the player, its liveness probe, and
-  the subtitle-track check. FFmpeg built with GnuTLS (5.0 or later) or with OpenSSL (8.0 or later); tested on 8.0.1
-  and 9.0.2, both on GnuTLS, as Arch and Omarchy ship it. The check asks ffprobe to verify the stream server's
-  certificate, and an ffprobe that cannot is not used. An older FFmpeg built with OpenSSL reads no system CA store,
-  so it refuses every server: episodes still play, but the track check never succeeds (the log's
-  `verify.ffprobe certificate FAIL` lines), so a release's subtitle languages stay unconfirmed. Update FFmpeg
+  the subtitle-track check. **FFmpeg 8.1 or later**, built with GnuTLS or with OpenSSL; tested on 8.1.2 and 9.0.2,
+  both on GnuTLS, as Arch and Omarchy ship it. A stream's address carries your TorBox key, so the player and the
+  check follow no redirect (the plugin follows one itself, only to an https address on a public host), and FFmpeg
+  8.0 and 8.0.1 (the 8.0 versions Arch shipped) cannot be told so: with it no episode plays (the plugin does not give the player the address and says to update
+  FFmpeg, then close the player window), and the track check is not used. The check also asks ffprobe
+  to verify the stream server's certificate. `omarchy-update` brings FFmpeg up to date; close the player afterwards,
+  since a player that is open keeps the FFmpeg it started with.
 - **Python 3** — standard library only, no pip packages (tested on 3.14, the version Omarchy ships)
 - **wl-clipboard** (`wl-copy`, `wl-paste`; Omarchy ships it) — copies a sign-in code or a trace id, and reads the
   clipboard when you paste into one of the plugin's fields (at most 4096 bytes, within two seconds)

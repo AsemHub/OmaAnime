@@ -19,7 +19,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.7"
+VERSION = "1.0.8"
 # The name the plugin's own directories and runtime files carry, so it shares none of them with another
 # plugin with the same CLI name; the CLI binary keeps its `omarchy-anime` name because it lives
 # inside the plugin folder.
@@ -1553,9 +1553,11 @@ def public_https_refusal(url: str) -> str | None:
 
 def _redirect_refusal(req, code: int, newurl: str) -> RedirectRefused | None:
     """Why `_GuardedRedirects` does not follow `req` to `newurl`, or None. The scheme rule holds for every request;
-    the origin and public-host rules only for one the plugin's client made (`Http.request`, `get_capped`), which
-    sets `oma_same_origin` and `oma_public`. A bare `urlopen` (`providers.range_check` on a stream link that carries
-    its token) follows its hop: mpv and ffprobe open that link and follow the same redirect anyway."""
+    the origin and public-host rules only for a request that asks for them: the plugin's client (`Http.request`,
+    `get_capped`) sets `oma_same_origin` and `oma_public`, and `providers.range_check` sets `oma_public` on a stream
+    link, which carries its token: its redirect is followed only to https on a public host, and the address it ends
+    at is the one ffprobe and mpv are given, which follow none themselves. A bare `urlopen` that asks for
+    neither gets the scheme rule alone."""
     errors = _http_errors()
     to = origin_label(newurl)
     if url_origin(newurl)[0] not in ("http", "https"):

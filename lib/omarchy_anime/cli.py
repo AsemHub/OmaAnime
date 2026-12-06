@@ -2841,12 +2841,36 @@ def _resolve(args, log: Log, settings: dict, dry_run: bool, ranked_sink: list | 
                                 for c in ranked if str(c.get("info_hash") or "").lower() in cached
                                 and not (dubs["avoid"] and c.get("dub_words"))]
 
-    def finish(cand: dict, stream: dict) -> dict | None:
-        """Final gate: the stream must answer HTTP. None means "count it as a failed probe and go on"."""
-        stream["range"] = range_check(http, log, stream["download"])
-        if not stream["range"].get("reachable", True):
+    # Each stream whose failed check has its row, kept itself (not its `id()`, which a freed stream gives away).
+    told_unreachable: list = []
+
+    def reachable(cand: dict, stream: dict) -> bool:
+        """The stream's range check, once per stream, before anything else opens its link: a redirect is
+        followed here only, to https on a public host, and the address it ended at replaces the link, so the probe
+        and the player (which follow none) open that. False, with the release's row, when the stream does not
+        answer or its redirect was refused (`redirect_refused`: `say.probe_kind` reads it)."""
+        if "range" not in stream:
+            stream["range"] = range_check(http, log, stream["download"])
+            final = stream["range"].pop("url", None)
+            if final:
+                stream["download"] = final
+        if stream["range"].get("reachable", True):
+            return True
+        if any(told is stream for told in told_unreachable):     # a fallback tried again: its row is there
+            return False
+        told_unreachable.append(stream)
+        refused = stream["range"].get("refused")
+        if refused:
+            probe_errors.append({"provider": stream.get("provider"), "id": cand["id"], "stage": "stream.redirect",
+                                 "redirect_refused": True, "error": f"redirect refused ({refused.get('why')})"})
+        else:
             probe_errors.append({"provider": stream.get("provider"), "id": cand["id"], "stage": "stream.probe",
                                  "error": f"unreachable ({stream['range'].get('error')})"})
+        return False
+
+    def finish(cand: dict, stream: dict) -> dict | None:
+        """Final gate: the stream must answer HTTP. None means "count it as a failed probe and go on"."""
+        if not reachable(cand, stream):
             return None
         for learned in reuse_learned:
             keep_tracks(*learned)              # the attempt's release plays: what its probe read is kept now
@@ -3204,6 +3228,9 @@ def _resolve(args, log: Log, settings: dict, dry_run: bool, ranked_sink: list | 
                         break
                 audio: list = []
                 if cand.get("has_lang") is not True:
+                    # The link's redirect is checked, and followed, before the probe opens it.
+                    if not reachable(cand, stream):
+                        continue
                     # No subtitle tracks known for this release; read the container header instead.
                     langs = probe_tracks(log, stream["download"], audio_sink=audio)
                     if langs is not None:
@@ -3335,6 +3362,7 @@ def _resolve(args, log: Log, settings: dict, dry_run: bool, ranked_sink: list | 
                     done = finish(cand, stream)
                     if done is not None:
                         return done
+                    continue                        # cached but unreachable or refused: `finish` wrote its row
                 probe_errors.append({"provider": "realdebrid", "id": cand["id"], "stage": "rd.info",
                                      "error": f"uncached ({stream['status']} {stream.get('progress')}%)",
                                      "torrent_id": stream["torrent_id"], "queued": True,
@@ -3926,6 +3954,8 @@ def diagnose_failure(probes: list[dict], settings: dict, outlook: dict) -> tuple
         # Nothing was asked, so the shape of the release list says nothing about why.
         return ("No provider was in a position to try this episode.",
                 f"Check the TorBox or Real-Debrid token — {ACCOUNTS}.")
+    if saymod.all_redirects_refused(probes):
+        return saymod.REDIRECT_REFUSED
     downloading = saymod.torbox_downloading(probes)
     if downloading is not None:
         return f"TorBox is downloading it ({downloading} %).", saymod.dub_clause(probes)

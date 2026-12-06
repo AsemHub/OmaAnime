@@ -18,7 +18,8 @@
 | **Prowlarr or Jackett** | Finds the episodes | free |
 | **AniList** | Keeps your list | free |
 
-You also need **Omarchy 4.0.3 or later**. Everything else the plugin uses comes with it.
+You also need **Omarchy 4.0.3 or later**, kept up to date (the player needs FFmpeg 8.1 or later). Everything else
+the plugin uses comes with it.
 
 ### Get TorBox for about $1.70 a month
 

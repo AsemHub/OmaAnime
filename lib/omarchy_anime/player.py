@@ -28,6 +28,7 @@ from .anilist import next_episode, not_out, scheduled_episode
 from .core import (APP_NAME, CACHE_DIR, MPV_SOCKET, PLAYER_LAUNCHER, RUNTIME_DIR, Log, StageError, cached_json,
                    LANGUAGE_VARIANTS, fallback_language, setting_variant, write_cache)
 from .mpv import PlayerClosed
+from . import say as saymod
 
 WINDOW_CLASS = f"{APP_NAME}-player"          # --wayland-app-id in bin/omarchy-anime-player
 SPECIAL = APP_NAME                          # Hyprland special workspace name
@@ -721,6 +722,59 @@ def prepare_load(mpv, log: Log, title: str, stamp: str | None) -> dict:
     return out
 
 
+# The running player's memory map, read for the libavformat it loaded. The library on disk can differ:
+# a player started before an FFmpeg update keeps the old one (the map then names it with ` (deleted)`).
+PROC_MAPS = "/proc/{pid}/maps"
+# FFmpeg 8.1's libavformat (62.12; 8.0.x is 62.3, 9.0 is 63.1). From it on, `max_redirects=0` (`load_file`) stops
+# every redirect; 8.0.1 has no such option and follows a verified https server's redirect to plain http with the key
+# (measured with Arch's 8.0.1, 8.1.2 and 9.0.2 builds). 8.0.2 to 8.0.4 have the option but share 8.0's 62.3: they are
+# refused too (Arch shipped none of them).
+PLAYER_LAVF_MIN = (62, 12)
+_LAVF_RE = re.compile(r"/libavformat\.so\.(\d+)\.(\d+)\.(\d+)(?:\s|$)")
+
+
+def player_libavformat(mpv, log: Log, stage: str = "mpv.loadfile") -> tuple[str | None, bool]:
+    """(the version of the libavformat the running player loaded, "63.1.102"; whether that file has been replaced on
+    disk since, its map line ending in ` (deleted)`), from the player's memory map; (None, False) when it cannot be
+    read (no pid, no map, no versioned libavformat in it). The lowest version when the map names several."""
+    try:
+        pid = int(mpv.command("get_property", "pid"))
+        text = Path(PROC_MAPS.format(pid=pid)).read_text(encoding="utf-8", errors="replace")
+    except PlayerClosed:
+        raise
+    except (StageError, OSError, TypeError, ValueError) as exc:
+        log.warn(stage, "ffmpeg_read", result="FAIL", error=f"{type(exc).__name__}: {exc}"[:200],
+                 suggest="the running player's FFmpeg could not be read; the link is not given to it")
+        return None, False
+    found: dict = {}
+    for line in text.splitlines():
+        m = _LAVF_RE.search(line)
+        if m:
+            version = tuple(int(n) for n in m.groups())
+            found[version] = found.get(version, False) or line.rstrip().endswith("(deleted)")
+    if not found:
+        return None, False
+    lowest = min(found)
+    return ".".join(map(str, lowest)), found[lowest]
+
+
+def require_redirect_refusal(mpv, log: Log, stage: str = "mpv.loadfile") -> None:
+    """Raises `StageError` (with the viewer's words, `say.player_ffmpeg_too_old`) unless the running player's FFmpeg
+    is 8.1 or later, so that `max_redirects=0` stops it following a redirect; the link is never sent otherwise.
+    Read on every load, not at the launch: a player the launcher started before an update keeps running."""
+    t0 = time.monotonic()
+    found, replaced = player_libavformat(mpv, log, stage)
+    ok = found is not None and tuple(int(n) for n in found.split(".")[:2]) >= PLAYER_LAVF_MIN
+    log.info(stage, "ffmpeg", result="PASS" if ok else "FAIL", ms=(time.monotonic() - t0) * 1000,
+             libavformat=found, replaced=replaced, minimum=".".join(map(str, PLAYER_LAVF_MIN)),
+             suggest="" if ok else "the player's FFmpeg follows a stream server's redirect with the account key; "
+                                   "the link was not given to it: update FFmpeg to 8.1 or later (`mpv --version` "
+                                   "names its libavformat; a player started before the update must be closed)")
+    if not ok:
+        words = saymod.player_ffmpeg_too_old(found, replaced)
+        raise StageError(stage, words["headline"], words["action"], say=words, libavformat=found)
+
+
 def load_file(mpv, log: Log, url: str, title: str, start: float, stage: str = "mpv.loadfile",
               paused: bool = False) -> None:
     """`loadfile <url> replace -1 {options}` with the title in the per-file options.
@@ -732,7 +786,12 @@ def load_file(mpv, log: Log, url: str, title: str, start: float, stage: str = "m
     change on and never the URL, a comma in it included; `start` in the map seeked as the string form does.
     So the URL is never the title even if `prepare_load`'s `set_property` was refused. A refused map is a
     failed play with its cause, never a play that shows the URL."""
-    options = {"force-media-title": str(title), "start": f"{float(start or 0):g}"}
+    # The link goes only to a player whose FFmpeg can refuse a redirect, and its file follows none: the
+    # address is the one `providers.range_check` ended at. A per-file option (measured on mpv 0.41 with FFmpeg 8.1.2
+    # and 9.0.2: a redirect, to https too, fails the load and nothing reaches its target; a direct link plays); it
+    # replaces a viewer's own `stream-lavf-o` for this file only.
+    require_redirect_refusal(mpv, log, stage)
+    options = {"force-media-title": str(title), "start": f"{float(start or 0):g}", "stream-lavf-o": "max_redirects=0"}
     if paused:
         # Opens paused (a per-file option, so it does not outlive this file): ready with nobody watching.
         options["pause"] = "yes"

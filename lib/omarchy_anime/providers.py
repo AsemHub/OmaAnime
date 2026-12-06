@@ -1488,37 +1488,58 @@ def check_stream(log: Log, component: str, url, **data) -> None:
 # through `httpproxy`. It never reads `https_proxy`, `all_proxy` or a `socks5://` value, so no proxy setup probes
 # differently from the argv form. Not `file`: the script names nothing on this machine. Not `http`: a stream
 # link carries the account key, and a plain `http://` link, or a redirect to one, would send it in the clear. FFmpeg
-# 9.0 checks a redirect's scheme against this list (http.c, "Protocol 'http' not on whitelist"); 8.0.1 does not, and
-# follows a verified https server's redirect to `http://` inside the same `https` open, over `tcp`, which `tls` needs
-# (measured on both).
+# 8.1 and 9.0 check a redirect's scheme against this list (http.c, "Protocol 'http' not on whitelist"); 8.0.1 does
+# not, and follows a verified https server's redirect to `http://` inside the same `https` open, over `tcp`, which
+# `tls` needs (measured on 8.0.1, 8.1.2 and 9.0.2). So the probe follows no redirect at all (`PROBE_REDIRECT_OPTION`):
+# `range_check` followed it already, and the probe is given the address it ended at.
 PROBE_PROTOCOLS = "pipe,https,tcp,tls,httpproxy"
+
+# The option that stops FFmpeg's http following a redirect, set to 0 in the probe's script: `max_redirects` (http.c;
+# default 8; a redirect past it fails the open with EIO before the next request). FFmpeg 8.0.2, 8.1 and later have it;
+# 8.0.1 does not, and its `ffprobe -h protocol=https` lists no such option (measured).
+PROBE_REDIRECT_OPTION = "max_redirects"
 
 # The option that makes FFmpeg's TLS check the server's certificate and its host name, as the probe's concat script
 # names it. Its default is off up to FFmpeg 8.x (`tls.h`, `TLS_VERIFY_DEFAULT` under `FF_API_NO_DEFAULT_TLS_VERIFY`)
 # and on from 9.0, so the script always sets it.
 PROBE_TLS_OPTION = "tls_verify"
 
-# ffprobe path -> whether it knows `PROBE_TLS_OPTION`, asked once per process (about 50 ms).
+# ffprobe path -> whether it knows `PROBE_TLS_OPTION` and `PROBE_REDIRECT_OPTION`, asked once per process (about
+# 50 ms each).
 _PROBE_VERIFIES: dict = {}
+# ffprobe path -> the option it lacks (`probe_verifies` False), for the line that says why it is not given the link.
+_PROBE_LACKS: dict = {}
+
+
+def _ffprobe_lists(log: Log, exe: str, protocol: str, option: str, stage: str) -> bool:
+    """Whether `ffprobe -h protocol=<protocol>` lists `-<option>`; one `verify.ffprobe <stage>` line."""
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run([exe, "-v", "error", "-h", f"protocol={protocol}"], capture_output=True, text=True,
+                              timeout=10)
+        listed = any(line.split()[:1] == ["-" + option] for line in proc.stdout.splitlines())
+        detail = {"rc": proc.returncode}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        listed, detail = False, {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    log.info("verify.ffprobe", stage, result="PASS" if listed else "FAIL", ms=(time.monotonic() - t0) * 1000,
+             option=option, listed=listed, **detail)
+    return listed
 
 
 def probe_verifies(log: Log, exe: str) -> bool:
-    """Whether the ffprobe at `exe` can check a certificate: its TLS options (`ffprobe -h protocol=tls`) list
-    `tls_verify`. Asked before any probe, because the concat demuxer only warns about an option nothing took
+    """Whether the ffprobe at `exe` can check a certificate and refuse a redirect: its TLS options
+    (`ffprobe -h protocol=tls`) list `tls_verify`, then its https options (`-h protocol=https`) list `max_redirects`.
+    Asked before any probe, because the concat demuxer only warns about an option nothing took
     (`concatdec.c`, "Unused options") after the request, key included, has been sent. The answer is kept per path:
     the probe then runs that same file."""
     if exe not in _PROBE_VERIFIES:
-        t0 = time.monotonic()
-        try:
-            proc = subprocess.run([exe, "-v", "error", "-h", "protocol=tls"], capture_output=True, text=True,
-                                  timeout=10)
-            listed = any(line.split()[:1] == ["-" + PROBE_TLS_OPTION] for line in proc.stdout.splitlines())
-            detail = {"rc": proc.returncode}
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            listed, detail = False, {"error": f"{type(exc).__name__}: {exc}"[:200]}
-        _PROBE_VERIFIES[exe] = listed
-        log.info("verify.ffprobe", "tls", result="PASS" if listed else "FAIL", ms=(time.monotonic() - t0) * 1000,
-                 option=PROBE_TLS_OPTION, listed=listed, **detail)
+        lacks = None
+        if not _ffprobe_lists(log, exe, "tls", PROBE_TLS_OPTION, "tls"):
+            lacks = PROBE_TLS_OPTION
+        elif not _ffprobe_lists(log, exe, "https", PROBE_REDIRECT_OPTION, "redirects"):
+            lacks = PROBE_REDIRECT_OPTION
+        _PROBE_VERIFIES[exe] = lacks is None
+        _PROBE_LACKS[exe] = lacks
     return _PROBE_VERIFIES[exe]
 
 
@@ -1556,6 +1577,9 @@ def probe_tracks(log: Log, url: str, timeout: int = 25, audio_sink: list | None 
     options it did not take and hands them to each connection). An ffprobe that does not know the option is not
     given the link (`probe_verifies`); a refused certificate is one `verify.ffprobe certificate` line.
 
+    No redirect is followed (`option max_redirects 0`): `url` is the address `range_check` ended at, and an
+    ffprobe without the option (FFmpeg 8.0.1, which follows a redirect to plain http) is not given the link either.
+
     Measured 2026-09-15, live, in the argv form: 0.9 s on a TorBox CDN link. Measured 2026-10-18, offline, against a
     loopback Range server at 20 MB/s: the stdin form reads the same languages on MKV and MP4 (its index first or last)
     with the same requests; about 9 % slower than the argv form on a 77 MB MKV (1.58 s against 1.46 s), within noise
@@ -1571,6 +1595,13 @@ def probe_tracks(log: Log, url: str, timeout: int = 25, audio_sink: list | None 
         log.warn("verify.ffprobe", "missing", result="FAIL", suggest="install ffmpeg (provides ffprobe)")
         return None
     if not probe_verifies(log, exe):
+        if _PROBE_LACKS.get(exe) == PROBE_REDIRECT_OPTION:
+            log.warn("verify.ffprobe", "unverified", result="FAIL", option=PROBE_REDIRECT_OPTION,
+                     reason="this ffprobe follows every redirect the stream server answers, to plain http too, and "
+                            "the link carries the account key",
+                     suggest="the release is not probed and plays unprobed; `ffprobe -h protocol=https` must list "
+                             "`max_redirects`: update FFmpeg to 8.1 or later (`ffprobe -version`)")
+            return None
         log.warn("verify.ffprobe", "unverified", result="FAIL", option=PROBE_TLS_OPTION,
                  reason="this ffprobe cannot check the stream server's certificate, and the link carries the "
                         "account key",
@@ -1579,7 +1610,7 @@ def probe_tracks(log: Log, url: str, timeout: int = 25, audio_sink: list | None 
                          "later); `ffprobe -version` names the library")
         return None
     script = (f"ffconcat version 1.0\nfile {_concat_token(url)}\noption user_agent {_concat_token(USER_AGENT)}\n"
-              f"option {PROBE_TLS_OPTION} 1\n")
+              f"option {PROBE_TLS_OPTION} 1\noption {PROBE_REDIRECT_OPTION} 0\n")
     cmd = [exe, "-v", "error", "-f", "concat", "-safe", "0", "-protocol_whitelist", PROBE_PROTOCOLS,
            "-show_entries", "stream=index,codec_type:stream_tags=language,title", "-of", "json", "-i", "pipe:0"]
     try:
@@ -1626,15 +1657,28 @@ def probe_tracks(log: Log, url: str, timeout: int = 25, audio_sink: list | None 
 
 
 def range_check(http: Http, log: Log, url: str) -> dict:
-    """Does the RD download host honour HTTP Range? Expect 206 + Content-Range."""
+    """Does the stream host honour HTTP Range? Expect 206 + Content-Range. Also the one place a stream link's redirect
+    is followed: only to https on a public host (`core.public_https_refusal`, through the guarded opener),
+    and `url` in the answer is the address it ended at, which the probe and the player are given instead of the link;
+    ffprobe and mpv follow no redirect themselves (`option max_redirects 0`, `player.load_file`). A refused redirect
+    is never sent: the answer is unreachable and its `refused` says why (`to`: the target's origin only)."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Range": "bytes=0-1"})
+    req.oma_public = True               # `core._redirect_refusal`: a redirect only to https on a public host
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=http.timeout) as resp:
+        with core.guarded_urlopen()(req, timeout=http.timeout) as resp:
             status, final = resp.status, resp.url
             cr = resp.headers.get("Content-Range")
             ar = resp.headers.get("Accept-Ranges")
             resp.read(2)
+    except core.RedirectRefused as exc:
+        why = str(exc)
+        log.warn("rd.rangeCheck", "redirect", result="FAIL", ms=(time.monotonic() - t0) * 1000,
+                 host=urllib.parse.urlparse(url).netloc, code=exc.code, to=exc.to, reason=exc.reason, error=why,
+                 suggest="the stream host sent the link, which carries the account key, on to an address that is not "
+                         "https on a public host; nothing was sent there and the next release is tried")
+        return {"seekable": False, "reachable": False, "status": exc.code, "content_range": None, "accept_ranges": None,
+                "error": why, "refused": {"to": exc.to, "why": why, "reason": exc.reason}}
     except urllib.error.HTTPError as exc:
         status, final = exc.code, exc.url
         cr, ar = exc.headers.get("Content-Range"), exc.headers.get("Accept-Ranges")
@@ -1647,12 +1691,14 @@ def range_check(http: Http, log: Log, url: str) -> dict:
         return {"seekable": False, "reachable": False, "status": None, "content_range": None, "accept_ranges": None,
                 "error": err}
     ok = status == 206 and bool(cr)
-    # A redirect is followed (the link's own token goes with it, as it does when mpv opens the link): the line names
-    # the origin it ended at, never its path or query.
+    # A redirect to https on a public host was followed (the link's own token goes with it): the line names the origin
+    # it ended at, never its path or query, and `moved` whether the address changed at all (a same-origin hop too).
     moved = {"moved_to": core.origin_label(final)} if final and core.url_origin(final) != core.url_origin(url) else {}
     log.info("rd.rangeCheck", "probe", result="PASS" if ok else "FAIL", ms=(time.monotonic() - t0) * 1000, status=status,
              content_range=cr, accept_ranges=ar, host=urllib.parse.urlparse(url).netloc, **moved,
+             moved=bool(final) and final != url,
              suggest="" if ok else "seeking may not work: the host did not answer a range request with 206")
-    return {"seekable": ok, "reachable": True, "status": status, "content_range": cr, "accept_ranges": ar}
+    return {"seekable": ok, "reachable": True, "status": status, "content_range": cr, "accept_ranges": ar,
+            "url": final or url}
 
 

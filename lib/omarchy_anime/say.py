@@ -573,6 +573,24 @@ def certificate_refused(episode, provider=None) -> dict:
             "action": "Try again on another network: café, hotel and work networks can get in the way.", "hint": ""}
 
 
+def player_ffmpeg_too_old(found: str | None, replaced: bool = False) -> dict:
+    """The player's FFmpeg cannot be told to refuse a redirect: before 8.1 (`found`, its libavformat) it
+    follows the stream server's redirect with the account key, to plain http too, so the link was not given to it.
+    `found` None: the running player's FFmpeg could not be read, and the link is not given either. `replaced`: that
+    library was replaced on disk since the player started (FFmpeg was updated): the open player keeps the old one
+    until it is closed, so the action is to close it, never to update again."""
+    if replaced:
+        return {"headline": "FFmpeg was updated, but the open player still uses the old one, so the episode wasn't "
+                            "opened.",
+                "action": "Close the player window, then play again.", "hint": ""}
+    action = "Update FFmpeg to 8.1 or later (run omarchy-update), close the player window, then play again."
+    if found is None:
+        return {"headline": "The plugin couldn't tell which FFmpeg the player uses, so it didn't open the episode.",
+                "action": action, "hint": ""}
+    return {"headline": "The player's FFmpeg is too old to open the episode safely, so it wasn't opened.",
+            "action": action, "hint": ""}
+
+
 def ready_in_the_background(episode) -> str:
     """The popout's line for an episode that became ready while the viewer watched another one: nothing was
     switched; the notification, Browse or the player's own episode list plays it (any play of it finds it ready)."""
@@ -633,8 +651,12 @@ def probe_kind(probe: dict) -> str:
     "blocked"     — the provider refused the account (the row of the guard that stops asking it again);
     "dubbed"      — the provider has it, but its audio read as a dub and `dubs=avoid` set it aside (`dubbed`: the
                     dub's language, or "");
+    "redirect"    — its stream server sent the link on to an address that is not https on a public host, which the
+                    plugin did not follow (`redirect_refused`);
     "other"       — any other answer.
     """
+    if probe.get("redirect_refused"):
+        return "redirect"
     if probe.get("queued"):
         return "queued"
     if probe.get("skipped"):
@@ -727,6 +749,17 @@ def cached_dub_named(probes: list[dict]) -> str | None:
 DUBBED_ACTION = "Choose another release in Browse, or allow dubs in Settings to watch it dubbed."
 
 
+# Every copy tried was refused for its stream server's redirect: the link carries the account key, and the
+# address it was sent on to was not https on a public host, so nothing was sent there.
+REDIRECT_REFUSED = ("The video server tried to move this episode to an address that isn't safe, so it wasn't opened.",
+                    "Try again in a little while.")
+
+
+def all_redirects_refused(probes: list[dict]) -> bool:
+    """Every row is a redirect the plugin refused (`probe_kind` "redirect")."""
+    return bool(probes) and all(probe_kind(p) == "redirect" for p in probes)
+
+
 def failure(probes: list[dict], settings: dict, outlook: dict) -> dict:
     """Why a play did not happen, as a headline, an action, and an optional hint.
 
@@ -736,6 +769,8 @@ def failure(probes: list[dict], settings: dict, outlook: dict) -> dict:
     if not list(probes or []):
         return {"headline": "Nothing was found for this episode.",
                 "action": "", "hint": "It may not have been released yet."}
+    if all_redirects_refused(probes):
+        return {"headline": REDIRECT_REFUSED[0], "action": REDIRECT_REFUSED[1], "hint": ""}
     downloading = torbox_downloading(probes)
     if downloading is not None:
         # A release TorBox queued is why the play stopped. First, because it is the

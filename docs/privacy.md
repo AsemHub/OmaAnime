@@ -141,9 +141,17 @@ you can read it there, as it can read your token files; no other user can.
 **The subtitle-track check** (`ffprobe`, before a play, when a release's languages are not known) reads the same
 address, so it checks the certificate too: the plugin tells ffprobe to verify it, gives it only an https address,
 and does not run the check with an ffprobe that cannot verify. When the certificate does not check out the request
-and your key are never sent and the release is played without that check. One case is left: if the stream server
-itself, after its certificate checked out, redirects to a plain `http://` address, FFmpeg before 9.0 follows it
-(9.0 and later refuse it). TorBox's servers have not done so in any play recorded while this was written.
+and your key are never sent and the release is played without that check.
+
+**Redirects.** A stream server can answer with a redirect to another address, and the key would go with it. Only the
+plugin's own check of the stream (one two-byte request) follows a redirect, and only to an https address on a public
+host; the subtitle-track check and the player are given the address it ended at and follow none themselves. A
+redirect anywhere else is refused before anything is sent there, and that copy is not played; when every copy is
+refused this way, the popout says the server tried to move the episode to an address that isn't safe. The player and
+the track check need FFmpeg 8.1 or later for this (FFmpeg 8.0 and 8.0.1, the 8.0 versions Arch shipped, cannot be told
+to follow no redirect): with an older FFmpeg the player is not given the address (the popout says to update FFmpeg and close the
+player window), and the track check is not used.
+TorBox's servers have not redirected in any play recorded while this was written.
 
 The plugin never joins a torrent swarm: nothing is uploaded to other peers, and nothing is fetched
 from a package registry while it runs.
