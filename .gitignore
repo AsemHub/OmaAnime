@@ -1,0 +1,4 @@
+# Python's compiled files, written beside the code when the plugin runs. Named here so that the folder stays a clean
+# checkout: an updater that refuses untracked files would refuse every copy that has been used.
+__pycache__/
+*.pyc

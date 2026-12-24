@@ -790,8 +790,17 @@ def load_file(mpv, log: Log, url: str, title: str, start: float, stage: str = "m
     # address is the one `providers.range_check` ended at. A per-file option (measured on mpv 0.41 with FFmpeg 8.1.2
     # and 9.0.2: a redirect, to https too, fails the load and nothing reaches its target; a direct link plays); it
     # replaces a viewer's own `stream-lavf-o` for this file only.
+    # mpv 0.42 opens https with a network client of its own (libcurl), on by default, which does not read that option:
+    # it followed the redirect with the key, and it does not write the error line `mpv.tls_refusal` reads. So it is
+    # off for this file, which FFmpeg opens as before (measured on mpv 0.42.0 with FFmpeg 9.1: the first request, a
+    # seek's, a refused certificate); its own redirect limit is set too, should an mpv use it all the same. An mpv
+    # without these options (0.41) skips a per-file option it does not know, and loads the file.
+    # The link is one video file. Should the server answer with a playlist instead, mpv would open the addresses in it
+    # and follow their redirects: `access-references=no` opens none (a file with ordered chapters then
+    # plays from start to end, as it is stored).
     require_redirect_refusal(mpv, log, stage)
-    options = {"force-media-title": str(title), "start": f"{float(start or 0):g}", "stream-lavf-o": "max_redirects=0"}
+    options = {"force-media-title": str(title), "start": f"{float(start or 0):g}", "stream-lavf-o": "max_redirects=0",
+               "curl-enabled": "no", "curl-max-redirects": "0", "access-references": "no"}
     if paused:
         # Opens paused (a per-file option, so it does not outlive this file): ready with nobody watching.
         options["pause"] = "yes"

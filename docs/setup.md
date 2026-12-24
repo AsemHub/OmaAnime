@@ -8,8 +8,8 @@ the README's [Install](../README.md#install).
 ## Requirements
 
 - **Omarchy 4.0.3 or later** — Quickshell 0.3.1 shell, Hyprland with the Lua config
-- **mpv** (tested on 0.41), **socat**, **ffprobe** (ffmpeg) — the player, its liveness probe, and
-  the subtitle-track check. **FFmpeg 8.1 or later**, built with GnuTLS or with OpenSSL; tested on 8.1.2 and 9.0.2,
+- **mpv** (tested on 0.41 and 0.42), **socat**, **ffprobe** (ffmpeg) — the player, its liveness probe, and
+  the subtitle-track check. **FFmpeg 8.1 or later**, built with GnuTLS or with OpenSSL; tested on 8.1.2, 9.0.2 and 9.1,
   both on GnuTLS, as Arch and Omarchy ship it. A stream's address carries your TorBox key, so the player and the
   check follow no redirect (the plugin follows one itself, only to an https address on a public host), and FFmpeg
   8.0 and 8.0.1 (the 8.0 versions Arch shipped) cannot be told so: with it no episode plays (the plugin does not give the player the address and says to update
