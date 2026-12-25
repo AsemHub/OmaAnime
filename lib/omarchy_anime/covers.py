@@ -111,8 +111,9 @@ def have(url: str) -> str:
 
 # ----------------------------------------------------------------------------- download
 
-def fetch_one(http: Http, log: Log, url: str, max_bytes: int = MAX_BYTES) -> str:
-    """Download one cover into the cache. Returns its path, or "" and one FAIL line on refusal."""
+def fetch_one(http: Http, log: Log, url: str, max_bytes: int = MAX_BYTES, same_origin: bool = False) -> str:
+    """Download one cover into the cache. Returns its path, or "" and one FAIL line on refusal. `same_origin`: a
+    redirect is followed only within the URL's own origin (a picture from an allow-listed host stays on it)."""
     p = cover_path(url)
     if p is None:
         log.warn("covers.fetch", "refuse", result="FAIL", url=url,
@@ -131,7 +132,7 @@ def fetch_one(http: Http, log: Log, url: str, max_bytes: int = MAX_BYTES) -> str
     t0 = time.monotonic()
     try:
         status, body, headers = http.request("covers", "GET", url, expect_json=False, retries=2, max_bytes=max_bytes,
-                                             public_only=True)
+                                             public_only=True, **({"same_origin": True} if same_origin else {}))
     except StageError as exc:
         if exc.data.get("reason") == "too_large":
             log.warn("covers.fetch", "too-big", result="FAIL", url=url, cap=max_bytes,
@@ -168,7 +169,8 @@ def fetch_one(http: Http, log: Log, url: str, max_bytes: int = MAX_BYTES) -> str
 
 
 def fetch_many(http: Http, log: Log, urls, *, workers: int = DEFAULT_WORKERS,
-               budget_s: float = DEFAULT_BUDGET_S, max_bytes: int = MAX_BYTES) -> dict[str, str]:
+               budget_s: float = DEFAULT_BUDGET_S, max_bytes: int = MAX_BYTES,
+               same_origin: bool = False) -> dict[str, str]:
     """Download every missing cover, at most `workers` at a time, for at most `budget_s` seconds.
 
     Returns {url: path} for every cover that is now on disk. Whatever the budget cut off is simply
@@ -180,7 +182,7 @@ def fetch_many(http: Http, log: Log, urls, *, workers: int = DEFAULT_WORKERS,
     daemon threads now, so neither this call nor the process waits for one. A late download is not in the answer;
     its file, written atomically, is there for the next warm, and a worker cut off by the process exit can leave
     a `.tmp.` file behind, which `prune` ages out with the covers. A worker takes no new URL once the budget is
-    spent.
+    spent. `same_origin`: each download follows a redirect only within its own URL's origin (`fetch_one`).
     """
     wanted, seen = [], set()
     for url in urls or []:
@@ -206,7 +208,7 @@ def fetch_many(http: Http, log: Log, urls, *, workers: int = DEFAULT_WORKERS,
                 except queue.Empty:
                     return
                 try:
-                    done.put((u, fetch_one(http, log, u, max_bytes), None))
+                    done.put((u, fetch_one(http, log, u, max_bytes, same_origin), None))
                 except BaseException as exc:            # noqa: BLE001 - handed to the caller's thread, as before
                     done.put((u, "", exc))
 

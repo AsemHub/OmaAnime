@@ -302,11 +302,53 @@ local function show_title(id, entry, from)
     return ""
 end
 
+-- A show found by the viewer's own words lists one pack, the one its play wrote the file for (`release`, its
+-- hash). The file is kept per show, so while a file is loaded its stamp's hash must be that pack's: another pack of the
+-- show on screen (its own file not written yet, or none: an order not known) lists nothing rather than the wrong
+-- files. A file without `release` (any other show) is not looked at here.
+local function release_of(listed)
+    local h = type(listed) == "table" and listed.release or nil
+    return (type(h) == "string" and #h == 40 and not h:find("[^0-9a-f]")) and h or nil
+end
+
+local function stamp_hash(stamp)
+    local h = type(stamp) == "string" and stamp:match("^%d+:%d+:(.*)$") or nil
+    return h and h:lower() or nil
+end
+
+-- A loose list's decision in the plugin's own log (`omarchy-anime trace <it>`), once per change of show, file or stamp:
+-- mpv's `msg` reaches no one (--no-terminal, output to /dev/null), and a menu that lists nothing must say why.
+local function log_menu(id, from, loose, count)
+    if opts.bin == "" then return end
+    local trace = string.format("mpv-menu-%d", os.time())
+    local json = utils.format_json({ mediaId = id, from = from, release = loose.pack, on_screen = loose.on,
+                                     listed = count,
+                                     why = loose.listed and "the file's pack is the one on screen (or the last played)"
+                                         or (loose.on and "the file on screen is of another pack"
+                                             or "the list names no pack") })
+    if not json then return end
+    mp.command_native_async(cli_command({
+        detach = true,
+        head = { opts.bin, "--trace", trace, "log-event" },
+        words = { "player.menu", "list", "--result", loose.listed and "PASS" or "SKIP", "--data", json },
+    }), function() end)
+end
+
 local function load_data()
     local id, from, why, entry, stamp = menu_show()
     menu_from = from
     local listed = id > 0 and read_json(cache_dir() .. "/episodes/" .. id .. ".json") or nil
     if listed and type(listed.episodes) ~= "table" then listed = nil end
+    local loose = nil      -- a loose file's decision, for the plugin's log: {pack, on, listed}
+    if listed and type(listed.release) == "string" then
+        local pack, on = release_of(listed), stamp_hash(stamp)
+        loose = { pack = listed.release, on = on, listed = pack ~= nil and not (on and on ~= pack) }
+        if not loose.listed then
+            msg.info("episodes menu: the list is of pack " .. tostring(listed.release) .. ", the file on screen is of "
+                     .. tostring(on) .. ": not listed")
+            listed = nil
+        end
+    end
     -- The stamp is part of the change: the next episode of the same show is a new file, a new play to tie the line to.
     -- It is constant within a file, so this is still one line per file, never one per tick or opening.
     local sig = from .. "|" .. id .. "|" .. tostring(listed ~= nil) .. "|" .. (stamp or "")
@@ -315,6 +357,7 @@ local function load_data()
         msg.info("episodes menu: show " .. id .. " named by " .. from .. " (" .. why .. "); "
                  .. (listed and (#listed.episodes .. " episodes listed") or (id > 0 and "no episode list on disk"
                      or "nothing to list")))
+        if loose then log_menu(id, from, loose, listed and #listed.episodes or 0) end
     end
     data = listed
     if id == 0 then return false, "Nothing is playing" end
@@ -1864,15 +1907,19 @@ local function play(index)
     -- one timeline under a recognisable name.
     local trace = string.format("mpv-%d-%d", os.time(), ep.episode)
     launched.trace = trace
+    local words = { tostring(data.mediaId), tostring(ep.episode) }
+    -- A loose show's list is one pack's: its play names that pack, never the one chosen last (`release_of`).
+    local pack = release_of(data)
+    if pack then words[#words + 1] = "--release"; words[#words + 1] = pack end
     local res = mp.command_native(cli_command({
         detach = true,
         head = { opts.bin, "--trace", trace, "play" },
-        words = { tostring(data.mediaId), tostring(ep.episode) },
+        words = words,
     }))
     -- `detach` returns immediately and reports nothing about the play itself — that is what made
     -- every failure invisible. The outcome now arrives through the status file, not from here.
     msg.info("play episode " .. ep.episode .. " trace=" .. trace ..
-             " spawn=" .. tostring(res and res.status))
+             " spawn=" .. tostring(res and res.status) .. (pack and (" release=" .. pack) or ""))
     retune_timer(true)
     -- Close the panel rather than redraw it. The loading screen is about to cover the
     -- window, and a list left open under an opaque bitmap is a panel the user can still scroll and

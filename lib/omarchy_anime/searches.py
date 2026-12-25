@@ -12,7 +12,7 @@ import os
 import time
 from pathlib import Path
 
-from .core import CACHE_DIR, Log, StageError, cached_json, write_cache
+from .core import CACHE_DIR, Log, StageError, cached_json, is_loose, write_cache
 from .score import guard_reading, pack_ranges, parse_title, sibling_name
 from . import say as saymod
 
@@ -23,7 +23,9 @@ _ROW_KEYS = ("id", "info_hash", "title", "total_size", "seeders", "num_files", "
 
 
 def path(anilist_id, episode) -> Path:
-    return SEARCH_DIR / f"{int(anilist_id)}-{int(episode)}.json"
+    """A loose show's list (`loose.py`) is the show's, not one episode's: every episode of it reads the one list,
+    kept as episode 1, so a pick, a failed row and the ready notification's release are found for any episode."""
+    return SEARCH_DIR / f"{int(anilist_id)}-{1 if is_loose(anilist_id) else int(episode)}.json"
 
 
 def _hash(release: dict) -> str:

@@ -766,6 +766,20 @@ def local_offsets(donor: list[float], target: list[float], offset: float, *,
     return round(max(abs(v) for v in moved.values()), 3), moved
 
 
+def match_spread(donor: list[float], target: list[float], offset: float) -> tuple[float, int, int]:
+    """How much of the episode the alignment covers: `(share, buckets landed, buckets read)` over the donor's 5-minute
+    buckets of at least `DRIFT_MIN_CUES` cues, a bucket landed when `MIN_MATCH_RATIO` of its cues land on the target's
+    at `offset`. Measured: another episode of the same fansub pack, whose karaoke opening is typeset at the same
+    times in every episode, aligns at a ratio of 0.46-0.83 but in 1 bucket of 5 (share 0.2); right files verified by
+    `offset_decision` cover 0.4-1.0."""
+    buckets: dict[int, list[float]] = {}
+    for c in donor:
+        buckets.setdefault(int(c // DRIFT_BUCKET_S), []).append(c + offset)
+    read = [cues for cues in buckets.values() if len(cues) >= DRIFT_MIN_CUES]
+    landed = sum(1 for cues in read if _landed(cues, target) >= MIN_MATCH_RATIO)
+    return (round(landed / len(read), 3) if read else 0.0), landed, len(read)
+
+
 def _median(values: list[float]) -> float:
     s = sorted(values)
     n = len(s)

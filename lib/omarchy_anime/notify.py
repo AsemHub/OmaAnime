@@ -69,7 +69,7 @@ import time
 from pathlib import Path
 
 from . import core, sessionbus
-from .core import Log, StageError
+from .core import Log, StageError, is_loose
 
 APP_NAME = "OmaAnime"
 NOTIFY = ("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
@@ -89,10 +89,18 @@ TOKEN = re.compile(r"[0-9a-f]{32}")
 # takes the info hash).
 CLICK_ACTIONS: dict[tuple[str, ...], frozenset[str]] = {
     ("play",): frozenset({"--show", "--no-pin", "--release"}),
-    ("player", "resume"): frozenset(),
+    # A loose show's ready Play names the release it waited for (`cli.ready_play_args`).
+    ("player", "resume"): frozenset({"--release"}),
 }
-NUMBER = re.compile(r"[0-9]{1,9}")
-HASH = re.compile(r"[0-9A-Za-z]{32,40}")
+# An id or an episode: a positive int below 2^31 (ten digits at most; a loose show's id, `core.LOOSE_BASE` and up, has
+# ten).
+NUMBER = re.compile(r"[0-9]{1,10}")
+NUMBER_END = 2 ** 31
+# The release a click names: exactly as every builder writes it, 40 lower-case hex characters. An add-on's hash is
+# refused unless it is 40 hex characters (`indexers.normalize_releases`), and each builder lower-cases it (the hold's
+# `cli.choice_facts`, the watcher's entry, `cli.ready_play_args`), so no base32 or upper-case hash is ever written.
+HASH = re.compile(r"[0-9a-f]{40}")
+
 # A click file larger than this is not read: one is about 300 bytes.
 CLICK_MAX_BYTES = 16384
 BIN = Path(__file__).resolve().parents[2] / "bin" / "omarchy-anime"
@@ -182,14 +190,22 @@ def refused_words(words) -> str | None:
         if tuple(words[:len(head)]) != head:
             continue
         rest = words[len(head):]
-        if len(rest) < 2 or not (NUMBER.fullmatch(rest[0]) and NUMBER.fullmatch(rest[1])):
+        if len(rest) < 2 or not all(NUMBER.fullmatch(w) and 0 < int(w) < NUMBER_END for w in rest[:2]):
             return f"{' '.join(head)} without its AniList id and episode as numbers"
         extra = iter(rest[2:])
+        seen = set()
         for word in extra:
             if word not in options:
                 return f"{' '.join(head)} with {word!r}, not an option a notification's click passes"
+            if word in seen:
+                return f"{' '.join(head)} with {word} twice"
+            seen.add(word)
             if word == "--release" and not HASH.fullmatch(next(extra, "")):
-                return "--release without an info hash"
+                return "--release without a 40-character lower-case info hash"
+        # `player resume --release` names the release a loose show's play waited for (`cli.ready_play_args`); a real
+        # id's resume never carries one.
+        if head == ("player", "resume") and "--release" in seen and not is_loose(rest[0]):
+            return "player resume with --release for an id that is not a loose show's"
         return None
     return f"{words[0]!r} is not an action a notification runs"
 

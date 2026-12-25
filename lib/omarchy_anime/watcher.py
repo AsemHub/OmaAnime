@@ -33,6 +33,7 @@ from pathlib import Path
 from . import core, pending, notify, playstate
 from . import say as saymod
 from .core import CACHE_DIR, Http, Log, StageError, BlockedError  # noqa: F401  (CACHE_DIR is rebound by the tests)
+from .core import is_loose
 
 LOCK_NAME = "pending-watch.lock"
 SPAWNED_NAME = "pending-watch.spawned"      # when `ensure` last started a watcher (wall time; `spawn_stamp`)
@@ -163,7 +164,9 @@ def play_action(entry: dict) -> list[str]:
     from . import searches                  # here, not at import: the bar's lean `status` imports this module
     media, ep = str(entry.get("mediaId")), str(entry.get("episode"))
     h = str(entry.get("infoHash") or "")
-    if h and searches.find_release(entry.get("mediaId"), entry.get("episode"), h):
+    # A loose show's play names the release it waited for, whatever the list holds now: its plain play would take the
+    # record's last chosen pack, not this one (a pack gone from the list then says so, `release.gone`).
+    if h and (is_loose(entry.get("mediaId")) or searches.find_release(entry.get("mediaId"), entry.get("episode"), h)):
         return ["play", media, ep, "--release", h, "--no-pin", "--show"]
     return ["play", media, ep, "--show"]
 

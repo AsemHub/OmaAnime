@@ -70,9 +70,15 @@ var CALL2_S = 2 * HTTP_MAX_S + 11
 // (anilist.py:818), then the request.
 var PACE_S = 61
 var ANILIST_S = PACE_S + CALL3_S
+// `covers warm --view watching`'s pictures of the shows found by typed words (cli_loose.py `loose_art_warm`): its
+// budget (`LOOSE_ART_BUDGET_S`, 8 s, checked before each show and each backdrop) and what one show can run past it:
+// the two TVmaze calls' shortest attempt (`TVMAZE_MIN_ATTEMPT_S`, 0.5 s each), the cover's 0.1 s and one backdrop
+// step's 0.1 s download and 0.2 s conversion floors: 1.4 s, rounded up.
+var LOOSE_ART_S = 8 + 2
 // The searches a release list makes for one add-on: an episode pass and a pack pass (cli.py:1498, 1536), each
 // add-on call joined for the indexer time (indexers.py:799-801).
 var PACK_LISTS = 4               // file lists read one after another, one indexer call each (cli.py:1688-1697)
+var LOOSE_ADDONS = 3             // the add-ons a loose list asks, one after another (`WORST["releases-loose"]`)
 
 // What each command that asks a server may take, in seconds, by its own timeouts, tries and passes. Where the code
 // puts no bound on a count (queued progress entries, the packs of a release list, AniList's sequel chains, the
@@ -114,7 +120,13 @@ var WORST = {
   // Its own budget is a wall-clock bound on the downloads (covers.py:196-222), after the view's list is read:
   // Airing's at the worst (cli.py:5254-5287).
   "covers": 33 * ANILIST_S + 8,
-  "covers-warm": ANILIST_S + 20                        // Continue Watching's list, then twenty seconds
+  // Continue Watching's list, then twenty seconds of covers, then the pictures of the shows found by typed words.
+  "covers-warm": ANILIST_S + 20 + LOOSE_ART_S,
+  // `releases` for a loose id (cli_loose.py, `releases_loose`) runs in the `releases` helper, whose deadline is the
+  // episode search's above: the add-ons' text search, one call each at the indexer time (cli.py:4369-4385; three
+  // counted, two add-ons and the built-in Torznab one; each more adds 300 s), and TorBox's cache check, one request
+  // per 90 hashes (providers.py:949), two counted. No ani.zip, AniList or subtitle request on this path.
+  "releases-loose": LOOSE_ADDONS * INDEXER_MAX_S + 2 * CALL3_S
 }
 
 // A deadline over a worst case: a quarter more, to the next whole minute, and never under NET_S.
@@ -137,6 +149,10 @@ var HELPERS = {
   "refused-picker": _local(ANSWER_BYTES, "Reading the player's state", false, false),
   "status": _local(ANSWER_BYTES, "Reading the player's state", false, false),
   "releases": _net(LIST_BYTES, "Searching for releases", false, true),
+  // Browse.qml's Search row: the id of the viewer's words, made or read in one local file (`loose`), no request.
+  "loose": _local(ANSWER_BYTES, "Keeping the search", true, true),
+  // Continue Watching's "Take off this list" on a show found by name (`loose --off`): one local file, no request.
+  "loose-off": _local(ANSWER_BYTES, "Taking it off the list", true, true),
   "later-play": _row("play", 0, 0, ANSWER_BYTES, "out", "The play", false, false),
   "later": _local(ANSWER_BYTES, "Saving the reminder", true, true),
   "play": _row("play", 0, 0, ANSWER_BYTES, "out", "The play", false, false),

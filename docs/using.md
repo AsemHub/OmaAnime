@@ -38,7 +38,7 @@ route.
 |---|---|
 | `Tab` / `Shift+Tab`, `h` `l`, `←` `→` | Cycle the five views |
 | `j` `k`, `↑` `↓`, `PageUp` `PageDown`, `Home` `End` | Move the cursor |
-| `Enter` | Continue Watching: play (or open the episodes when there is nothing to play, as for an entry that is not out yet). Lists: depends on the list (see below). Other views: open the episodes |
+| `Enter` | Continue Watching: play (or open the episodes when there is nothing to play, as for an entry that is not out yet; a show found by its name plays from the pack you played last). Lists: depends on the list (see below). Search's last row: look the words up as releases (see *An anime that is not on AniList*). Other views: open the episodes |
 | `e` | Open the episodes of the selected show |
 | `[` `]` | Lists: switch between Planning, Paused, Completed, Dropped and Rewatching |
 | `,` | Open Settings; the overlay hides until it closes |
@@ -117,6 +117,97 @@ above the video; a release you pick plays in the same player. While an episode i
 paused one, or one you sought back into from its end) `p` stays pause, and the red line does not offer it. A player
 that was already running when the plugin updated keeps its older script and is not lent `p`: `omarchy-anime player
 restart` once. The popout offers **Choose a release** after a refused play.
+
+### An anime that is not on AniList
+
+The app is for anime. When AniList does not list the one you want, the release search is the way in: Search lists
+what AniList has for your words, and under it one more row: **Search releases for “*your words*”** (the only row,
+and selected, when AniList found nothing). `Enter` or a click on it looks the words up as releases on your anime
+indexers, by name. Nothing is searched until you press it. The same words always come back to the same list, so
+what you played and watched is remembered.
+
+The list opens with the words as its title:
+
+- **Ready to play now**: releases TorBox already has. They play at once, however few are sharing them.
+- **TorBox fetches these first**: releases people are sharing that TorBox does not have yet. A play waits for
+  TorBox to download it, as any play of an uncached release does (with **Keep waiting** and **Tell me when it's
+  ready**).
+- **Cannot play**: why, on each row ("nobody is sharing it and TorBox does not have it", "only 3 sharing this
+  pack…"). `Enter` on one says why and plays nothing.
+
+The list is by name, so other shows whose titles hold your words can be in it: read the names. A release's
+subtitle languages are read when it plays, so the list shows none. `Enter` on a pack lists its episodes: each as
+*Episode n · size*, the one you played last and the ones you watched marked, the next one selected. `Enter` plays
+it; `Escape` goes back to the releases. A pack TorBox does not have yet shows one row, "Its episode list is known
+once TorBox has this release": `Enter` plays its first episode, and the full list is there next time. A
+single-file release plays straight away. `/` searches again with other words for the same show; `r` searches the
+same words again. There is no pin here.
+
+Only anime releases are searched: when nothing is found, the list says which indexers were asked.
+
+In the player such a show works as any other: its episode list (Tab, or ☰) shows the pack you are playing, each
+episode by the part of its file's name that tells it apart. It opens on the one playing, with the ones you watched
+marked and ▶ on the first after the last one you watched; `Enter`, a click or `n` plays from that same pack. When you
+pick another pack, the list empties; while the old one is still on screen (the new one waits or failed) its list
+comes back within seconds, and an idle player shows none until the new one plays. At the end of an episode
+the next file of the pack plays by itself when **Auto-next** is on, as for any show; the last file has none. A pack
+TorBox did not have when you picked it has no episode list and no next episode in the player until you open its
+list again once TorBox has it and play from it.
+
+Once you have played it, such a show is in **Continue Watching** (Browse and the popout) as any show you are
+watching is: under your words, and *Ep n of m* from the pack you played last. It has no picture, but the first letter
+of its name in the picture's place, unless you turn on **Pictures from TVmaze** in Settings (off by default). With it
+on, TVmaze is sent the show's IMDb number and sees your IP address, and the show still has no picture until a subtitle file
+of that pack has been checked against the video (see *Subtitles in your language* below), whether or not it is the
+one turned on: the database files that file under its show, and that show's IMDb number is then kept for the pack.
+The next time the shell reads Continue Watching, its poster (and, on the player's loading screen, a blurred background
+picture) is fetched from [TVmaze](https://www.tvmaze.com), credited at the foot of Settings: "Pictures of shows
+found by name: TVmaze (tvmaze.com), CC BY-SA"; a click on it (or Enter) opens tvmaze.com. No screen that shows the
+pictures carries the line. Never from your words or a release's
+name, so never another show's picture. Turned off again, TVmaze is asked nothing and these shows have no picture, one
+fetched before included; it is shown again if you turn the setting back on. The list changes within seconds, the
+episode playing from its next play. A pack whose checked files name two different shows gets no picture. A film,
+a show TVmaze does not have, a file only offered, or a play whose file already has your language (the databases are
+not asked) leaves the row as it was, with no picture.
+
+The episode in the row is the one you stopped part way through, when it comes after every episode you have watched in that pack; otherwise it is the
+one after the highest episode you have watched there (watching an earlier one again does not move it back). The
+player's episode list marks the same episode with ▶, and the release list's episodes open on it. The show sits among
+your AniList shows by when you last played it.
+
+- `Enter` or a click plays that episode from that same pack, even if you have chosen another pack since without
+  playing it.
+- `e`, a right-click or **⋯ → Episodes** opens its release list on that pack's episodes; `p` opens the release list.
+- **⋯ → Take off this list** (or `x`) takes it off Continue Watching until you play it again. What you watched, and
+  where you stopped, is kept: play it again from Search and it comes back on the right episode.
+
+It also leaves the list when you have watched the pack's last episode. A pack TorBox had not listed when you played
+it keeps the show off the list until you open its release list again once TorBox has it. None of this needs the
+network: when AniList cannot be read and has no saved list, these shows are listed alone, with a line saying so.
+
+**Subtitles in your language.** When the file has no track in your subtitle language (your setting) and you have a
+Subdl or OpenSubtitles key in Accounts, the subtitle databases are asked a few seconds after the video starts (the
+video never waits for them). They are sent the words you typed, the show's name as the played file's own name gives
+it, the season and episode from that file's name (or its number in the pack), and, to OpenSubtitles, a fingerprint of
+the video file (see the privacy notes). A name alone can find another show's or another episode's file, so a file
+found this way is **turned on only when there is proof it belongs to this video**: its lines line up with the file's
+own subtitles over most of the episode (this needs a Matroska file whose index lists its own text subtitles' times;
+some files have that, and the plugin reads it from the stream), or OpenSubtitles recognises the video file itself.
+Any other file is only **offered**: it is in the player's subtitle list (`j`), titled "… · unverified · may be
+another show", and stays off until you choose it. With no proof possible (no such index, picture-only subtitles, or
+a fansub track so full of styled signs that it lines up with any episode of its release) nothing found by name is
+turned on. The popout's subtitle line then says which happened, with your language's name (French here): "French
+from Subdl · shifted +0.03 s" when a file was turned on, "French from Subdl found by title only, may be another show ·
+not turned on · 2 with j" when files are only offered, and the play's own line when nothing was found: "No French
+subtitles · playing with English — the source platform has no French for this title" when another language's track
+is on, "No French subtitles for this episode" when none is.
+
+What still differs: no picture unless you turned them on and a verified subtitle file named the show (above), no logo or episode pictures, no
+episode titles (the files' names stand in), no subtitles
+borrowed from other releases' tracks (the release list reads no tracks, and many of its rows are other shows), nothing
+downloaded ahead (a TorBox play adds the whole pack at once), its episodes are its release list's rather than a page
+of pictures, and it is not on your AniList lists (the Lists tab) nor shown when you are signed out of AniList; nothing
+is written to AniList for it. Playing a release adds it to your TorBox account, as any play does.
 
 ### Tell me when it's ready
 
@@ -231,6 +322,7 @@ Every setting, with its default, its range and what it changes, is in
 | `allowBatches` | true | packs are candidates too; the episode's file is streamed out of the pack |
 | `sideloadSubtitles` | true | borrow your language from another release, then Subdl and OpenSubtitles, when the one playing lacks it |
 | `subtitleSyncMaxOffset` | 60 | how far (seconds) a borrowed subtitle file may be shifted; 0 loads it unshifted |
+| `tvmazePictures` | false | the poster of a show found by its name, from TVmaze, which is sent the show's IMDb number and your IP address; off sends it nothing |
 | `showTitleInBar` | false | show "Title · Ep N" next to the icon |
 | `maxTitleWidth` | 180 | pixels before the bar title is cut with an ellipsis; 0 is unlimited |
 | `pollIntervalSec` | 5 | how often the bar asks mpv for the position |

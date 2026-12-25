@@ -14,8 +14,8 @@ import re
 import time
 from pathlib import Path
 
-from .core import (CACHE_DIR, CONFIG_DIR, LARGE_MAX_BYTES, Http, Log, StageError, cached_json, read_token, write_cache,
-                   write_token)
+from .core import (CACHE_DIR, CONFIG_DIR, LARGE_MAX_BYTES, Http, Log, StageError, cached_json, is_loose, read_token,
+                   write_cache, write_token)
 
 GRAPHQL_URL = "https://graphql.anilist.co"
 PIN_REDIRECT = "https://anilist.co/api/v2/oauth/pin"
@@ -673,6 +673,32 @@ def is_mutation(query: str) -> bool:
     return "\n".join(lines).lstrip().startswith("mutation")
 
 
+# The ids a GraphQL document writes into its own text (`relations_batch`'s aliases): ten digits, as every loose id is.
+_TEN_DIGITS = re.compile(r"(?<![\w.])\d{10}(?![\w.])")
+
+
+def loose_ids(variables, query: str = "") -> list[int]:
+    """The loose ids (`core.is_loose`) a request would carry: any int in `variables` (nested lists and objects too) and
+    any ten-digit number written in the document. A show found by the viewer's own words has no AniList entry, and a
+    real id that happened to equal one must never be read or written for it."""
+    found: list[int] = []
+
+    def walk(v):
+        if isinstance(v, bool):
+            return
+        if isinstance(v, int) and is_loose(v):
+            found.append(v)
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x)
+    walk(variables)
+    found += [int(m) for m in _TEN_DIGITS.findall(query or "") if is_loose(m)]
+    return sorted(set(found))
+
+
 PENDING_FILE = "pending-progress.json"
 
 
@@ -858,7 +884,21 @@ class AniList:
         self.answered_anonymously = True
         return data
 
+    def _refuse_loose(self, stage: str, ids: list[int], what: str) -> StageError:
+        """The client's guard for the loose band: logged once per id and stage, and the error every caller gets."""
+        seen = self.__dict__.setdefault("_loose_logged", set())
+        if (stage, tuple(ids)) not in seen:
+            seen.add((stage, tuple(ids)))
+            self.log.warn(f"anilist.{stage}", "loose", result="SKIP", ids=ids, what=what,
+                          reason="an id from the loose band is a show found by the viewer's own words, with no AniList "
+                                 "entry: nothing is asked of AniList, written, or queued for it",
+                          suggest="a caller passed a loose id to the AniList client; it should ask core.is_loose first")
+        return StageError(f"anilist.{stage}", "This show is not on AniList.", "", loose=ids)
+
     def _post(self, stage: str, query: str, variables: dict | None, retries: int, send_token: bool) -> dict:
+        ids = loose_ids(variables, query)
+        if ids:
+            raise self._refuse_loose(stage, ids, "request")
         self._pace(stage)
         headers = {"Content-Type": "application/json"}
         if send_token:
@@ -1262,6 +1302,8 @@ class AniList:
         # What this call sent and whether it queued, for the caller's outcome line,
         # which runs in a `finally` and so also after a read-back that raises.
         self.last_write, self.last_queued = None, False
+        if is_loose(media_id):
+            raise self._refuse_loose("progress", [int(media_id)], "save_progress")
         if not self.token:
             raise StageError("anilist.progress", "not authenticated", "omarchy-anime auth anilist")
         status = "COMPLETED" if complete else "CURRENT"
@@ -1319,6 +1361,9 @@ class AniList:
         """Queue a write AniList did not take, stamped with the account it was made under (`user`, the token's `sub`):
         `flush_pending` sends it to that account only, so a sign-out and another account's sign-in never put one
         viewer's progress on another's public list. One entry per account and show."""
+        if is_loose(media_id):
+            self._refuse_loose("progress", [int(media_id)], "_queue_pending")
+            return
         path = pending_path()
         user = self.user_id
         queue = [q for q in _pending_entries(cached_json(path, None))
@@ -1335,6 +1380,15 @@ class AniList:
         sign-out or sign-in has dropped since: `drop_unowned_pending`). Another account's entries stay queued for it."""
         path = pending_path()
         queue = _pending_entries(cached_json(path, None))
+        loose = [q for q in queue if is_loose(q.get("mediaId"))]
+        if loose:
+            # Never retried, whoever's they are: a queue file that holds one (written before the guard, or by hand)
+            # loses it here, and the rest is kept as it was.
+            queue = [q for q in queue if q not in loose]
+            write_cache(path, queue)
+            self._refuse_loose("progress", sorted({int(q["mediaId"]) for q in loose}), "flush_pending")
+            self.log.warn("anilist.progress", "dropped", result="PASS", dropped=len(loose), kept=len(queue),
+                          reason="queued writes for loose ids are dropped, not retried")
         if not queue or not self.token:
             return []
         user = self.user_id

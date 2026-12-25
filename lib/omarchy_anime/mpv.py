@@ -196,7 +196,9 @@ class Mpv:
             return True
         return False
 
-    def command(self, *cmd, timeout: float = 10.0):
+    def command(self, *cmd, timeout: float = 10.0, log_data: bool = True):
+        """One IPC command and its reply's data. `log_data=False` keeps the reply out of the debug line (a stream
+        link, which may carry the provider's key)."""
         assert self.sock is not None
         self._id += 1
         rid = self._id
@@ -219,7 +221,8 @@ class Mpv:
                 continue
             if msg.get("request_id") == rid:
                 self.log.debug("mpv.ipc", "reply", ms=(time.monotonic() - t0) * 1000, command=cmd[0],
-                               error=msg.get("error"), data=str(msg.get("data"))[:120])
+                               error=msg.get("error"),
+                               data=str(msg.get("data"))[:120] if log_data else "<not logged>")
                 if msg.get("error") != "success":
                     raise StageError("mpv.ipc", f"{cmd[0]} failed: {msg.get('error')}")
                 return msg.get("data")

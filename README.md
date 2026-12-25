@@ -86,6 +86,13 @@ rm -rf ~/.config/omaanime ~/.cache/omaanime   # optional: sign-ins, settings, yo
 - [Indexer add-ons](docs/addons.md): connect another catalogue, or have your AI agent write one
 - [From a terminal](docs/terminal.md) and [how it works](docs/architecture.md)
 
+## Sources
+
+Show data and pictures come from [AniList](https://anilist.co) and [ani.zip](https://api.ani.zip). Pictures of a show
+found by your own words (not on AniList) come from [TVmaze](https://www.tvmaze.com), whose API is licensed
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), only when you turn them on in Settings. The same
+credit, with a link to TVmaze, is at the foot of the plugin's Settings.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

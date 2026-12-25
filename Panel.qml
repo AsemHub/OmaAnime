@@ -104,12 +104,14 @@ Panel {
   }
 
   function entryTitle(entry) {
+    if (entry && entry.loose === true) return String(entry.title || "")    // a show found by name: its words
     if (!entry || !entry.media) return ""
     var t = entry.media.title || {}
     return String(t.english || t.romaji || "")
   }
 
   function entryLine(entry) {
+    if (entry && entry.loose === true) return Model.looseEpisodeText("Episode ", entry)
     if (!entry || !entry.media) return ""
     var n = entry.next || {}
     var total = entry.media.episodes ? " of " + entry.media.episodes : ""
@@ -246,6 +248,17 @@ Panel {
           border.width: 1
           border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
           clip: true
+
+          Text {
+            anchors.centerIn: parent
+            visible: text !== ""
+            text: root.np && root.np.loose === true
+                  ? Model.looseInitial(root.np.title, root.nowPlayingCover()) : ""    // found by name, no picture
+            textFormat: Text.PlainText
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.subtitle
+          }
 
           Image {
             anchors.fill: parent

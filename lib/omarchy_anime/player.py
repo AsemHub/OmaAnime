@@ -848,8 +848,28 @@ def _load_resume() -> dict:
     return cached_json(RESUME_FILE, None) or {}
 
 
+def read_resume_table() -> dict:
+    """The whole resume file, read once, for `resume_entries(id, table)` over several shows."""
+    table = _load_resume()
+    return table if isinstance(table, dict) else {}
+
+
 def read_resume(media_id: int, episode: int) -> dict | None:
     return _load_resume().get(_key(media_id, episode))
+
+
+def resume_entries(media_id: int, table: dict | None = None) -> dict[int, dict]:
+    """Every stored episode of one show, `{episode: entry}`, from one read of the resume file (or from `table`, the
+    file read once by a caller that asks for several shows: `read_resume_table`)."""
+    prefix = f"{int(media_id)}:"
+    out = {}
+    for key, entry in (_load_resume() if table is None else table).items():
+        if str(key).startswith(prefix) and isinstance(entry, dict):
+            try:
+                out[int(str(key)[len(prefix):])] = entry
+            except ValueError:
+                continue
+    return out
 
 
 def store_resume(media_id: int, episode: int, pos: float, dur: float, info_hash: str | None = None) -> dict:

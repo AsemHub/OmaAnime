@@ -19,7 +19,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.9"
+VERSION = "1.1.0"
 # The name the plugin's own directories and runtime files carry, so it shares none of them with another
 # plugin with the same CLI name; the CLI binary keeps its `omarchy-anime` name because it lives
 # inside the plugin folder.
@@ -32,6 +32,25 @@ CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 MPV_SOCKET = RUNTIME_DIR / f"{APP_NAME}-mpv.sock"  # keep short: sun_path is 108 bytes
 PLAYER_LAUNCHER = Path(__file__).resolve().parents[2] / "bin" / "omarchy-anime-player"
+
+# A show no list holds, played from releases found by the viewer's own words, has a **loose id** from this band
+# (`loose.py` keeps its record): every int-keyed path (searches, resume, the player stamp, a QML `int`, which is 32-bit
+# and signed) takes it. AniList's highest id was 219 923 on 2026-11-15 (an anonymous query of the newest entry; ids are
+# shared by anime and manga), about 9 000 times below the band's base, and 147 million ids are left below 2^31. Every
+# reader that would ask AniList, ani.zip or a subtitle database about the id asks `is_loose` first; the AniList client
+# refuses one itself.
+LOOSE_BASE = 2_000_000_000
+LOOSE_END = 2 ** 31                     # exclusive
+
+
+def is_loose(media_id) -> bool:
+    """The id is in the loose band. Never raises: anything that is not an int (or a digit string) is not loose."""
+    try:
+        n = int(media_id)
+    except (TypeError, ValueError):
+        return False
+    return LOOSE_BASE <= n < LOOSE_END
+
 
 ANIZIP_URL = "https://api.ani.zip/mappings"
 RD_URL = "https://api.real-debrid.com/rest/1.0"
@@ -97,6 +116,9 @@ DEFAULT_SETTINGS = {
     # Side-loaded subtitles.
     "sideloadSubtitles": True,       # run the side-load stage at all (schema + defaults)
     "subtitleSyncMaxOffset": 60,     # anchor search window in seconds; 0 disables retiming (schema)
+    # The pictures of a show found by typed words come from TVmaze, which AniList's rows never need: off until the
+    # viewer turns it on (`cli_loose.tvmaze_on`: off sends TVmaze nothing and draws none of its pictures).
+    "tvmazePictures": False,
     "subtitleFont": "",                    # "" = automatic, follows subtitleLanguage (player.subtitle_font)
     "subsCacheMaxBytes": 16 * 1024 * 1024,  # config.json only; `subs prune` default
 }
@@ -1221,6 +1243,23 @@ def _files_sig(paths: list[str]) -> tuple:
     return tuple(_stat_sig(p) for p in paths)
 
 
+# A value with a scheme (the device's stream link, `remember_secret`ed by the app's play).
+_LINK_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]{0,63}://")
+
+
+def _secret_values(values):
+    """[values], each link's secret query values beside it (a key's rule takes those): a link is looked for whole,
+    never by its first 16 characters, which are its scheme and the start of its host and cut ordinary addresses on that
+    host. In a line the query rule has cut its query already, so the scheme, host and path stay, as for
+    any address (`redact_text`)."""
+    for value in values:
+        yield value
+        if _LINK_RE.match(value):
+            for m in _SECRET_QUERY_RE.finditer(value):
+                yield m.group(2)
+                yield urllib.parse.unquote(m.group(2))
+
+
 def _secret_pattern():
     """The needle list, rebuilt when the config folder changed (a token saved, which is a rename, or removed) or a
     file it read was edited in place (by hand, or by an older build): one `stat` of the folder and of each file per
@@ -1237,8 +1276,10 @@ def _secret_pattern():
     paths = [str(p) for p in (*_secret_files(), torznab_servers.path()) if p.exists()]
     files = _files_sig(paths)
     needles = []
-    for value in sorted(set(known_secrets()), key=len, reverse=True):
-        if len(value) >= _SECRET_PREFIX_LEN:
+    for value in sorted(set(_secret_values(known_secrets())), key=len, reverse=True):
+        if _LINK_RE.match(value):        # a link: whole only, never its first 16 (scheme and host)
+            needles.append(re.escape(value))
+        elif len(value) >= _SECRET_PREFIX_LEN:
             needles.append(re.escape(value[:_SECRET_PREFIX_LEN]) + _TOKEN_CHARS + "*")
         else:                            # a whole word only: `tok` must not mask `token`, but `key tok.` is masked
             needles.append(f"(?<![A-Za-z0-9]){re.escape(value)}(?![A-Za-z0-9])")
@@ -1556,12 +1597,15 @@ def _redirect_refusal(req, code: int, newurl: str) -> RedirectRefused | None:
     the origin and public-host rules only for a request that asks for them: the plugin's client (`Http.request`,
     `get_capped`) sets `oma_same_origin` and `oma_public`, and `providers.range_check` sets `oma_public` on a stream
     link, which carries its token: its redirect is followed only to https on a public host, and the address it ends
-    at is the one ffprobe and mpv are given, which follow none themselves. A bare `urlopen` that asks for
-    neither gets the scheme rule alone."""
+    at is the one ffprobe and mpv are given, which follow none themselves; the read of that same address by
+    `mkvcues.read_range` sets `oma_no_redirect` and follows none either. A bare `urlopen` that asks for none of these
+    gets the scheme rule alone."""
     errors = _http_errors()
     to = origin_label(newurl)
     if url_origin(newurl)[0] not in ("http", "https"):
         return errors.RedirectRefused(code, to, "only http and https are followed", "redirect_scheme")
+    if getattr(req, "oma_no_redirect", False):
+        return errors.RedirectRefused(code, to, "this request follows no redirect", "no_redirect")
     if getattr(req, "oma_public", False):
         why = public_https_refusal(newurl)
         if why:

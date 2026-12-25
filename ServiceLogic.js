@@ -545,7 +545,12 @@ function autoNextDecision(tick, state) {
   var last = state.lastAdvance
   if (last && Number(last.mediaId) === mediaId && Number(last.episode) === episode)
     return no("already advanced to this episode")
-  return { play: true, mediaId: mediaId, episode: episode, reason: "advance" }
+  var out = { play: true, mediaId: mediaId, episode: episode, reason: "advance" }
+  // A show found by the viewer's own words names the pack its next file is in: the play carries it, so the
+  // next episode is file n+1 of the pack on screen, never the one chosen last. Any other show's `next` has none.
+  var release = typeof next.release === "string" && /^[0-9a-f]{40}$/.test(next.release) ? next.release : ""
+  if (release) out.release = release
+  return out
 }
 
 // ------------------------------------------------------------------- progress without the player
@@ -635,7 +640,7 @@ function progressRows(play, nowSec) {
 // choosing can do better than auto-play; a missing token or a player that would not load a file
 // are not about releases at all.
 var PICKER_STAGES = ["index.search", "score.prefilter", "score.ambiguous", "score.decision",
-                     "score.file_pick", "resolve", "release.gone"]
+                     "score.file_pick", "resolve", "release.gone", "loose.release", "loose.episode", "loose.unseeded"]
 
 // The picker's line when `releases` fails. The headline, then the action from
 // `say` when the CLI sent one (the panel shows both too): "no indexer add-on" without its "add one
@@ -785,6 +790,89 @@ function nextToPlay(entry) {
   return (next.aired ? next.episode : next.rewatch) || null
 }
 
+// A show found by the viewer's own words has a loose id (`core.LOOSE_BASE <= id < core.LOOSE_END`, as BrowseModel's
+// `isLoose`; a node test holds the three equal).
+var LOOSE_BASE = 2000000000
+var LOOSE_END = 2147483648
+
+function isLooseId(id) {
+  var n = Number(id)
+  return isFinite(n) && Math.floor(n) === n && n >= LOOSE_BASE && n < LOOSE_END
+}
+
+function isReleaseHash(h) {
+  return typeof h === "string" && /^[0-9a-f]{40}$/.test(h)
+}
+
+// What a Continue Watching entry plays, `{mediaId, episode, release}`, or null for nothing: the popout row's click and
+// ▶ (`Service.playNext`) and Browse's Enter on the row (`rowPlay`). An AniList entry plays `nextToPlay`, with no
+// release (the play finds one), as it always did. A show found by the viewer's own words (`loose: true`, the engine's
+// `loose_watching_row`) plays its next file from the pack played last, carrying that pack's hash: without a loose id,
+// a whole positive episode and a 40-hex hash it plays nothing, never `play ID N` alone (that plays the pack chosen
+// last, which may be another).
+function entryPlay(entry) {
+  if (!entry || typeof entry !== "object") return null
+  if (entry.loose === true) {
+    var next = entry.next && typeof entry.next === "object" ? entry.next : {}
+    var n = Number(next.episode)
+    if (!isLooseId(entry.id) || !(n > 0) || Math.floor(n) !== n || !isReleaseHash(next.release)) return null
+    return { mediaId: Number(entry.id), episode: n, release: next.release }
+  }
+  var ep = nextToPlay(entry)
+  return ep ? { mediaId: entry.media.id, episode: ep, release: "" } : null
+}
+
+// What Browse's Enter on a list row plays, `{mediaId, episode, release}`, or null. A loose id plays only what its
+// entry gave (`row.play`, from `entryPlay`); any other row its own `mediaId` and `episode`, with no release, as before.
+function rowPlay(row) {
+  if (!row || !row.mediaId || !row.episode) return null
+  if (isLooseId(row.mediaId)) {
+    var p = row.play
+    return p && Number(p.mediaId) === Number(row.mediaId) && isReleaseHash(p.release) ? p : null
+  }
+  return { mediaId: row.mediaId, episode: row.episode, release: "" }
+}
+
+// The ids of Continue Watching's rows of shows found by name whose pictures are due (`artPending`: the pack has a
+// verified show and no TVmaze answer of the current form is held, or it is past its life). The Service starts a
+// `covers warm --view watching` for them at most once per `LOOSE_ART_REWARM_MS`; the CLI caches every answer, a failure
+// too, so a row stays pending only until a warm has reached it.
+var LOOSE_ART_REWARM_MS = 300000
+
+function looseArtPending(list) {
+  var out = []
+  if (!isList(list)) return out
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    if (e && e.loose === true && e.artPending === true && isLooseId(e.id)) out.push(Number(e.id))
+  }
+  return out
+}
+
+// `tvmazePictures` as one `status` answer gives it, against the one before (`seen`: null before the first). `changed`
+// when it was switched meanwhile, in Settings or from a terminal: Continue Watching is read again, so its rows gain or
+// lose their pictures now. It is the CLI's own reading, never the sheet's before the write landed.
+function tvmazeSwitch(settings, seen) {
+  if (!settings || typeof settings !== "object" || settings.tvmazePictures === undefined)
+    return { on: seen, changed: false }
+  var on = asBool(settings.tvmazePictures, false)
+  return { on: on, changed: seen !== null && seen !== undefined && on !== seen }
+}
+
+// Whether the Service warms now for these pending rows: some row is pending and the last such warm (`lastMs`, 0 for
+// none) is at least `LOOSE_ART_REWARM_MS` old.
+function looseArtWarmDue(pending, lastMs, nowMs) {
+  return isList(pending) && pending.length > 0 && Number(nowMs) - (Number(lastMs) || 0) >= LOOSE_ART_REWARM_MS
+}
+
+// A loose play's load, as now-playing says it (`loose: true`): the show, the file, the pack and when it started, or ""
+// for any other now-playing. The Service reads Continue Watching again when this changes, so the row of a show found
+// by name names the pack just loaded (the engine records it before now-playing is written) and never the one before.
+function looseLoadKey(np) {
+  if (!np || typeof np !== "object" || np.loose !== true || !isLooseId(np.mediaId)) return ""
+  return [Number(np.mediaId), Number(np.episode) || 0, String(np.infohash || ""), String(np.startedAt || "")].join(":")
+}
+
 // Whether a play turned away before it started because the entry is not out (`playRefusal`) has outlived its
 // moment, so its line goes:
 //   entry          — the poll's play entry (`status.play`), or null
@@ -869,6 +957,8 @@ function listAnswerRows(r) {
 // The answer's stale marker, {savedAt, ageSeconds, reason}, when its rows are the saved list; null for a fresh read.
 function listAnswerStale(r) {
   if (isList(r) || listAnswerRows(r) === null) return null
+  // AniList could not be read and nothing was saved: the rows are only the shows found by name (`watching_answer`).
+  if (r.stale.saved === false) return { savedAt: 0, ageSeconds: 0, reason: String(r.stale.reason || ""), saved: false }
   var savedAt = Number(r.stale.savedAt)
   if (!(savedAt > 0)) return null
   return { savedAt: savedAt, ageSeconds: Number(r.stale.ageSeconds) || 0, reason: String(r.stale.reason || "") }
@@ -905,10 +995,13 @@ function savedWhen(savedAtMs, nowMs) {
 function listStaleText(o) {
   o = o || {}
   var stale = o.stale
-  if (!stale || typeof stale !== "object" || !(Number(stale.savedAt) > 0)) return ""
+  var unsaved = !!stale && typeof stale === "object" && stale.saved === false
+  if (!stale || typeof stale !== "object" || (!unsaved && !(Number(stale.savedAt) > 0))) return ""
   var reason = String(stale.reason || "")
   var why = reason === "unreachable" || reason === "timeout" ? "Can't reach AniList right now."
           : "AniList isn't answering right now."
+  if (unsaved) return why + " Only the shows you found by name are listed; " + String(o.what || "your list")
+                      + " shows once AniList answers."
   var nowMs = Number(o.nowMs) > 0 ? Number(o.nowMs) : Date.now()
   return why + " This is " + String(o.what || "your list") + " from " + savedWhen(Number(stale.savedAt) * 1000, nowMs)
          + "."

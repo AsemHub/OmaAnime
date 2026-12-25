@@ -38,6 +38,7 @@ Omarchy shell (Quickshell)                      Python CLI (standard library onl
 |---|---|
 | `core.py` | settings and their layers, token files, the JSONL log and its redaction, the HTTP client, atomic cache writes |
 | `cli.py` | the commands and the play pipeline |
+| `cli_loose.py` | the commands' part for a show found by your own words, not on AniList |
 | `anilist.py` | AniList GraphQL: lists, search, media, progress writes, the rate-limit pacing |
 | `anizip.py` | ani.zip: an AniList id to AniDB/TVDB/TMDB ids and per-episode numbering |
 | `fribb.py` | Fribb's anime-lists: whether a show's TMDB id is a movie's or a TV series', fetched weekly by the subtitle worker into a small index |

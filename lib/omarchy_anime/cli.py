@@ -38,7 +38,7 @@ from .mpv import Mpv
 from . import mpv as mpvmod
 from .anilist import (AniList, franchise_shows, next_episode, not_out, known_titles, known_spellings, plan_hints,
                       prequel_shows, related_shows, relation_nodes, remembered_episodes, saved_answer,
-                      token_expiry, valid_media_id, shown as log_value,
+                      token_expiry, valid_media_id, shown as log_value, Unreachable,
                       FRANCHISE_QUERY, RATE_FILE, TOP100_CACHE_NAME, TOP100_MAX_AGE)
 from . import indexers
 from .indexers import release_key
@@ -64,10 +64,13 @@ from . import private_args
 from . import covers
 from . import thumbs as thumbsmod
 from . import extsubs
+from . import mkvcues
 from . import subs as subsmod
 from . import say as saymod
 from . import searches
 from . import pins
+from . import loose as loosemod
+from . import tvmaze as tvmazemod
 from . import pending as pendingmod
 from . import notify as notifymod
 from . import watcher as watchermod
@@ -78,6 +81,16 @@ from . import addon_check, addon_help
 # The `status` command's code lives where `bin/omarchy-anime` can reach it without importing this module.
 from .status import (ADVANCED_SETTINGS, SHEET_SETTINGS, emit_json, fail_internal, fail_stage, player_state,
                      report_setting_notes)
+# The commands' part for a show found by typed words; `cli.<name>` stays each one's address for callers and tests.
+from .cli_loose import (  # noqa: F401
+    _have_picture, _tvmaze_get, do_loose, loose_art, LOOSE_ART_BUDGET_S, loose_art_warm, LOOSE_BACKDROP_MIN_W,
+    LOOSE_COMMANDS, LOOSE_COVER_MIN_H, loose_drop_menu, loose_empty_words, loose_episode_marks, loose_gate,
+    loose_ids_of, loose_last, LOOSE_LOADING_BACKDROP_S, loose_mark_chosen, loose_mark_played, loose_menu_payload,
+    loose_next_episode, loose_pack_art, loose_pack_marks, loose_pick_files, loose_playable, loose_played_at,
+    loose_progress, loose_record, loose_restore_menu, LOOSE_SKIPPED, loose_tick_next, loose_unseeded,
+    loose_watching_row, loose_watching_rows, merge_watching, ready_play_args, refresh_loose_panel, releases_loose,
+    resolve_loose, subs_external_loose, TVMAZE_DIR, TVMAZE_ENTRY_MAX_AGE_S, tvmaze_entry_path,
+    TVMAZE_MIN_ATTEMPT_S, tvmaze_prune, TVMAZE_TEMP_MAX_AGE_S, WORKS)
 
 # `player resume`'s detached play, by name so a test spawns nothing real.
 _spawn_detached = subprocess.Popen
@@ -2389,6 +2402,8 @@ def cover_kind(cover: dict | None) -> str | None:
 
 def _resolve(args, log: Log, settings: dict, dry_run: bool, ranked_sink: list | None,
              status: "playstate.PlayStatus | None", search: "searches.Search") -> dict:
+    if is_loose(args.anilist_id):
+        return resolve_loose(args, log, settings, dry_run, ranked_sink, status, search)
     picked = search.pick
     # "Keep waiting" from a held play (`play --release <the original> --wait --dub <the dub>`): the pick is the
     # release TorBox is downloading, waited for again on the same download with the dub held as the choice.
@@ -2717,6 +2732,25 @@ def _resolve(args, log: Log, settings: dict, dry_run: bool, ranked_sink: list | 
         # A pick's and the prefetch's one release: their donors are the episode's stored search, of any age.
         ranked_sink[:] = (release_donor_pool(ranked[0], donor_releases, args.anilist_id, args.episode)
                           if picked or reused is not None else donor_pool(ranked, donor_releases))
+    return resolve_ranked(args, log, settings, dry_run, ranked_sink, status, search,
+                          http=http, say=say, t_all=t_all, picked=picked, keep_waiting=keep_waiting, reused=reused,
+                          ids=ids, series_title=series_title, lang=lang, alt=alt, ranked=ranked, releases=releases,
+                          donor_releases=donor_releases, dropped=dropped, sideload_info=sideload_info,
+                          precheck_key=precheck_key, require_cover=require_cover, pin_dropped=pin_dropped,
+                          movie=movie, single_episode=single_episode, own_titles=own_titles,
+                          torbox_client=torbox_client)
+
+
+def resolve_ranked(args, log: Log, settings: dict, dry_run: bool, ranked_sink: list | None,
+                   status: "playstate.PlayStatus | None", search: "searches.Search", *, http: Http, say,
+                   t_all: float, picked, keep_waiting: bool, reused, ids: dict, series_title: str, lang: str,
+                   alt: list, ranked: list[dict], releases: list[dict], donor_releases: list[dict], dropped: dict,
+                   sideload_info, precheck_key, require_cover, pin_dropped: bool, movie: bool,
+                   single_episode: bool, own_titles, torbox_client, pick_files=None) -> dict:
+    """The resolve from its ranked releases on: TorBox's cache check, the pack file pick, the stored search, and
+    each provider's loop to a stream that answers (`finish`), a held wait (`Held`) or the diagnosis. `_resolve` hands it
+    the entry's facts it decided; `settings` is the resolve's own (a pick's `prefer`). `pick_files` replaces
+    `pick_pack_files` (same arguments and answer): a loose show's play picks its file by the stored order."""
     result = {
         "trace": log.trace, "anilist_id": args.anilist_id, "episode": args.episode, "ids": ids,
         "series_title": series_title, "episode_title": ids.get("title"), "subtitle_language": lang,
@@ -2770,7 +2804,9 @@ def _resolve(args, log: Log, settings: dict, dry_run: bool, ranked_sink: list | 
     learn_pack_files(ranked, http, log, settings, getattr(args, "file_source", None), picked=bool(picked),
                      guard=guard)
     no_file: list = []
-    ranked = pick_pack_files(ranked, log, settings, lang, rejected_sink=no_file)
+    # In place, not rebound: `_resolve`'s `require_cover` closure reads this same list after the pick (the base rebound
+    # the one name both shared), so a pack the pick set aside reaches its donor pool as dropped.
+    ranked[:] = (pick_files or pick_pack_files)(ranked, log, settings, lang, rejected_sink=no_file)
     for cand in no_file:
         search.reject(cand, "pack_files")
     search.set_passed(ranked)
@@ -4137,6 +4173,8 @@ def do_releases(args, log: Log, settings: dict) -> dict:
     offered_by = [ix.name for ix in reg.loaded if ix.offers("text_search")]
     log.info("releases", "text_search", result="PASS" if offered_by else "SKIP", offered_by=offered_by,
              loaded=[ix.name for ix in reg.loaded], text_search=bool(offered_by))
+    if is_loose(args.anilist_id):
+        return releases_loose(args, log, settings, reg, offered_by)
     words = str(getattr(args, "query", None) or "").strip()
     if not reg.loaded:
         # Nothing can search. A stored list with releases in it is still an answer (a pick
@@ -4195,7 +4233,7 @@ def do_releases(args, log: Log, settings: dict) -> dict:
 # none would play), not a missing token or a player that would not load a file. `ServiceLogic.PICKER_STAGES` is the
 # shell's copy (`wantsPicker`); a test holds the two equal.
 PICKER_STAGES = ("index.search", "score.prefilter", "score.ambiguous", "score.decision", "score.file_pick", "resolve",
-                 "release.gone")
+                 "release.gone", "loose.release", "loose.episode", "loose.unseeded")
 
 
 def lend_picker_key(log: Log, args, stage: str, background: bool) -> bool:
@@ -4544,8 +4582,11 @@ def do_play(args, log: Log, settings: dict) -> dict:
     """
     # The show's name from the local title cache every list command writes — no request, and it
     # makes the shared entry self-describing for a surface that has nothing else to go on.
-    known = known_titles(args.anilist_id) or {}
-    refused = not_out_gate(args, log, known)
+    loose = is_loose(args.anilist_id)
+    # A loose show's name is its record's (refused here, before the claim, when the record is gone); it has no
+    # AniList status, so the not-out gate does not apply.
+    known = {"romaji": loose_record(args.anilist_id).get("title")} if loose else known_titles(args.anilist_id) or {}
+    refused = None if loose else not_out_gate(args, log, known)
     if refused is not None:
         return refused
     status = playstate.PlayStatus(log, args.anilist_id, args.episode, trace=log.trace,
@@ -4594,7 +4635,8 @@ def do_play(args, log: Log, settings: dict) -> dict:
             # anyway (`map.anizip` runs in the search stage), so a slow host costs the loading screen
             # its picture, not the episode.
             art_http = Http(log, min(2.0, float(settings["httpTimeout"])))
-            art = loading_art(log, art_http, args.anilist_id, args.episode, status.title)
+            art = (loose_art(log, args, status.title) if loose else
+                   loading_art(log, art_http, args.anilist_id, args.episode, status.title))
             status.set_art(art)
             if EPISODES_SCRIPT.exists():
                 mpv.ensure_script(str(EPISODES_SCRIPT), EPISODES_SCRIPT_KEY)
@@ -4605,7 +4647,8 @@ def do_play(args, log: Log, settings: dict) -> dict:
         else:
             # The loading screen's picture is still worked out (it reads no player): it is on the entry, and the player
             # draws it only once nothing is watched (the episode ended meanwhile: auto-next's case).
-            status.set_art(loading_art(log, Http(log, min(2.0, float(settings["httpTimeout"]))), args.anilist_id,
+            status.set_art(loose_art(log, args, status.title) if loose else
+                           loading_art(log, Http(log, min(2.0, float(settings["httpTimeout"]))), args.anilist_id,
                                        args.episode, status.title))
             out = play_stream(args, log, settings, status, background=True)
     except Held as exc:
@@ -4868,7 +4911,13 @@ def play_stream(args, log: Log, settings: dict, status: playstate.PlayStatus, mp
     # `subs.prepare` never raises and `sub-add` failing leaves the current track selected.
     sideload = None
     sub_source = "embedded" if not sub_fallback else "none"
-    if sub_fallback and as_bool(settings.get("sideloadSubtitles"), True):
+    loose = is_loose(args.anilist_id)
+    if sub_fallback and loose:
+        log.info("subs.prepare", "loose", result="SKIP", lang=lang,
+                 reason="a show found by the viewer's own words: no subtitles are borrowed from other releases (with "
+                        "no show test they may be another show's); the subtitle databases are asked by name in the "
+                        "background, behind a gate")
+    if sub_fallback and not loose and as_bool(settings.get("sideloadSubtitles"), True):
         http_subs = Http(log, settings["httpTimeout"])
         sideload = subsmod.prepare(http_subs, log, ranked, chosen_candidate(ranked, result["chosen"]), settings,
                                    episode=args.episode, alt=(result.get("ids") or {}).get("alt_numbers"),
@@ -4898,10 +4947,15 @@ def play_stream(args, log: Log, settings: dict, status: playstate.PlayStatus, mp
     # Now-playing snapshot for the bar (cover, title, next). One AniList call; playback must not fail without it.
     media = None
     http = Http(log, settings["httpTimeout"])
-    try:
-        media = AniList(http, log, AniList.load_token()).media(args.anilist_id)
-    except StageError as exc:
-        log.warn("anilist.media", "skip", result="FAIL", error=str(exc), suggest="now-playing will lack cover and next")
+    if loose:
+        log.info("anilist.media", "skip", result="SKIP", anilist=args.anilist_id,
+                 reason="a show found by the viewer's own words: no AniList entry, so no cover, episode count or next")
+    else:
+        try:
+            media = AniList(http, log, AniList.load_token()).media(args.anilist_id)
+        except StageError as exc:
+            log.warn("anilist.media", "skip", result="FAIL", error=str(exc),
+                     suggest="now-playing will lack cover and next")
     snapshot = {k: (media or {}).get(k) for k in ("id", "title", "episodes", "status", "format", "nextAiringEpisode",
                                                   "coverImage")}
     titles = snapshot.get("title") or {}
@@ -4931,15 +4985,35 @@ def play_stream(args, log: Log, settings: dict, status: playstate.PlayStatus, mp
                                    lang, stream["provider"]),
         "media": snapshot, "next": next_episode(snapshot, progress),
     }
+    if loose:
+        # The next episode is file n+1 of the pack on screen (`loose.next_of`), read from the record after the
+        # resolve, which stored TorBox's order of a pack it listed; none after its last file or while no order is known.
+        nxt = loosemod.next_of(loosemod.load(args.anilist_id) or {}, result["chosen"]["info_hash"], args.episode)
+        now.update(loose=True, next=nxt)
+        # The popout's cover: the pack's verified show's poster, only when it is already on disk (`loose_pack_art`);
+        # never in `snapshot`, so the fetch below never asks for it on the play's start.
+        pack_art = loose_pack_art(loosemod.load(args.anilist_id), result["chosen"]["info_hash"], log)
+        if pack_art["cover"]:
+            now["cover"] = pack_art["coverUrl"]
+        log.info("nowplaying", "next", result="PASS" if nxt["episode"] else "SKIP", loose=True, episode=args.episode,
+                 next=nxt["episode"], info_hash=nxt["release"], reason=nxt["why"])
     # The popout draws this cover from a file, never over https. One ~41 KB download on a
     # path that has already spent seconds finding a release; a failure only costs the placeholder.
     covers.fetch_many(http, log, covers.collect_urls(snapshot), budget_s=3.0)
     covers.attach_now_playing(now)
+    if loose:
+        # Before now-playing is written: the shell reads Continue Watching again when it sees a loose play's
+        # now-playing (`ServiceLogic.looseLoadKey`), and that read must find this pack as the one played last.
+        loose_mark_played(log, args.anilist_id, args.episode, result["chosen"]["info_hash"])
     playermod.write_now_playing(now)
+    if loose:
+        # The in-player episode list of the pack on screen, from the record (no thumbnails: none exist).
+        refresh_loose_panel(log, mpv, args.anilist_id, args.episode, result["chosen"]["info_hash"])
     # The in-player episode list, derived from what `now` already holds. `http` is already
     # open for the covers fetch above, so thumbnails ride the same client.
-    refresh_episode_panel(log, mpv, media or now.get("media"), int(now.get("listProgress") or 0), args.episode,
-                          http=http)
+    if not loose:
+        refresh_episode_panel(log, mpv, media or now.get("media"), int(now.get("listProgress") or 0), args.episode,
+                              http=http)
     log.info("nowplaying", "write", result="PASS", path=str(playermod.NOW_PLAYING_FILE), mediaId=args.anilist_id,
              episode=args.episode, cover=bool(now["cover"]), coverPath=bool((now.get("coverPath") or {}).get("large")))
     result["now_playing"] = now
@@ -4954,7 +5028,8 @@ def play_stream(args, log: Log, settings: dict, status: playstate.PlayStatus, mp
         result["ready_notice"] = notifymod.send(
             log, waited.get("show") or result["series_title"],
             saymod.ready_body(args.episode, waited.get("original"), waited.get("subtitles")),
-            [{"name": "play", "label": "Play", "args": ["player", "resume", str(args.anilist_id), str(args.episode)],
+            [{"name": "play", "label": "Play",
+              "args": ready_play_args(args.anilist_id, args.episode, result["chosen"]["info_hash"]),
               "click": saymod.CLICK_PLAY}],
             why=f"the episode is ready and loaded paused: {ready_why}", sound=True)
         if result["ready_notice"].get("sent"):
@@ -4964,7 +5039,9 @@ def play_stream(args, log: Log, settings: dict, status: playstate.PlayStatus, mp
     settle_taken(log, args, "remove", "a play of the episode streamed it")
     # No release carries the language, or the borrowed track's timing is unverified —
     # ask the subtitle databases in the background; the play does not wait for them.
-    if sub_fallback or (sideload and sideload.get("timing_verified") is not True):
+    # A show found by typed words: the same worker asks by name, and its gate decides what is turned on.
+    if (sub_fallback and loose) or (not loose and (sub_fallback or (sideload and sideload.get("timing_verified")
+                                                                     is not True))):
         result["external"] = spawn_external_worker(log, settings, args, result, ranked, mpv,
                                                    nothing_on=sub_fallback, donor_unverified=bool(sideload))
     if unseen:
@@ -5020,7 +5097,8 @@ def tell_ready(args, log: Log, result: dict, why: str, sound: bool, told: str) -
     notice = notifymod.send(
         log, waited.get("show") or result["series_title"],
         saymod.ready_body(args.episode, waited.get("original"), waited.get("subtitles")),
-        [{"name": "play", "label": "Play", "args": ["player", "resume", str(args.anilist_id), str(args.episode)],
+        [{"name": "play", "label": "Play",
+          "args": ready_play_args(args.anilist_id, args.episode, (result.get("chosen") or {}).get("info_hash")),
           "click": saymod.CLICK_PLAY}],
         why=why, sound=sound)
     if notice.get("sent"):
@@ -5176,6 +5254,25 @@ def list_answer(entries: list[dict], stale: dict | None) -> dict | list:
     return {"ok": True, "entries": rows, "stale": stale} if stale else rows
 
 
+def watching_answer(client: AniList, log: Log, max_age: float, loose: bool = False) -> dict | list:
+    """`watching` for the signed-in viewer: AniList's CURRENT list (fresh, cached or saved, as `list_entries` reads
+    it) with the rows of the shows found by the viewer's own words merged in by when each was last played
+    (`merge_watching`). With no such row the answer is `list_entries`' own, byte for byte. When AniList cannot be read
+    and nothing was saved, the local rows answer alone, marked `stale` with `saved: false` (no AniList row is shown);
+    with no local row either, AniList's failure stands as before. Only a caller that asks (`--loose`: the Service and
+    Browse that draw these rows) gets them; a shell from before them gets AniList's answer as it always did."""
+    local = loose_watching_rows(log) if loose else []
+    try:
+        entries = client.list_entries("CURRENT", user_id=client.user_id, max_age=max_age)
+    except Unreachable as exc:
+        if not local:
+            raise
+        log.warn("watching", "loose", result="ALONE", added=len(local), reason=exc.kind, error=str(exc),
+                 suggest="AniList cannot be read and no list was saved: only the shows found by name are listed")
+        return list_answer(local, {"savedAt": None, "ageSeconds": None, "reason": exc.kind, "saved": False})
+    return list_answer(merge_watching(entries, local) if local else entries, client.list_stale)
+
+
 def do_anilist(args, log: Log, settings: dict) -> dict | list:
     http = Http(log, settings["httpTimeout"])
     client = AniList(http, log, AniList.load_token())
@@ -5183,7 +5280,8 @@ def do_anilist(args, log: Log, settings: dict) -> dict | list:
     # shell can hand to Qt without a single https request. Nothing is downloaded here —
     # `covers warm` does that — so a cached list stays a local read.
     if args.cmd in ("watching", "list"):
-        # `watching` is `list --status CURRENT`; it stays as its own command because Service.qml,
+        # `watching` is `list --status CURRENT` plus the shows found by name being watched (`watching_answer`, the
+        # signed-in viewer's own list only); it stays as its own command because Service.qml,
         # Panel.qml and docs/terminal.md all call it by that name.
         status = "CURRENT" if args.cmd == "watching" else str(getattr(args, "status", "CURRENT") or "CURRENT").upper()
         max_age = 0 if args.refresh else 300
@@ -5199,6 +5297,8 @@ def do_anilist(args, log: Log, settings: dict) -> dict | list:
             # to replace, not a generic failure.
             raise StageError("anilist.list", "the AniList token names no user", "omarchy-anime auth anilist",
                              reason="token_rejected")
+        if args.cmd == "watching":
+            return watching_answer(client, log, max_age, bool(getattr(args, "loose", False)))
         entries = client.list_entries(status, user_id=client.user_id, max_age=max_age)
         return list_answer(entries, client.list_stale)
     # Top 100 and Airing answer an outage with their saved copy too, `--refresh` included.
@@ -5254,11 +5354,12 @@ def media_cover_map(ids: list[int]) -> dict[str, dict]:
 
 def media_id_words(log: Log, words: list[str]) -> list[int]:
     """`--media`'s words as AniList ids: ASCII digits naming an id `valid_media_id` takes. Any other word (a sign, a
-    space, another script's digits, 0, past 2^31-1) is skipped with one WARN naming how many and the first few; the
-    rest are warmed."""
+    space, another script's digits, 0, past 2^31-1, a loose id: a show found by the viewer's own words has no cover) is
+    skipped with one WARN naming how many and the first few; the rest are warmed."""
     ids, bad = [], []
     for word in words:
         mid = valid_media_id(int(word)) if re.fullmatch(r"[0-9]{1,10}", str(word)) else None
+        mid = None if is_loose(mid) else mid
         (ids if mid is not None else bad).append(mid if mid is not None else str(word))
     if bad:
         log.warn("covers.warm", "media_refused", result="FAIL", refused=len(bad), first=[log_value(w) for w in bad[:3]],
@@ -5315,12 +5416,16 @@ def do_covers(args, log: Log, settings: dict) -> dict:
     requested = list(dict.fromkeys(urls))
     hit = [u for u in requested if covers.have(u)]
     paths = covers.fetch_many(http, log, requested, workers=args.workers, budget_s=args.budget)
+    # The shows found by typed words in Continue Watching: their pictures, signed in or not, after AniList's covers
+    # (a slow TVmaze never delays those), within their own bound (`loose_art_warm`).
+    loose_art = loose_art_warm(log, http, min(LOOSE_ART_BUDGET_S, float(args.budget))) if "watching" in views else None
     if args.media:
         media = media_cover_map(args.media)
     covers.maybe_prune(log)
-    return {"requested": len(requested), "hit": len(hit), "downloaded": max(0, len(paths) - len(hit)),
+    return {"requested": len(requested), "hit": len(hit),
+            "downloaded": max(0, len(paths) - len(hit)) + int((loose_art or {}).get("downloaded") or 0),
             "failed": len(requested) - len(paths), "ms": round((time.monotonic() - t0) * 1000, 1),
-            "media": media, "paths": paths}
+            "media": media, "paths": paths, **({"looseArt": loose_art} if loose_art is not None else {})}
 
 
 def resolve_for_subs(args, log: Log, settings: dict) -> tuple[list[dict], dict, dict]:
@@ -5459,8 +5564,9 @@ def do_subs_external(args, log: Log, settings: dict) -> dict:
     if lang is None:
         raise StageError("subs.external", f"{args.lang!r} is not a language the plugin knows",
                          f"--lang takes one of: {', '.join([*LANGUAGE_TABLE, *LANGUAGE_VARIANTS])}")
-    mapping = anizip_mappings(http, log, args.anilist_id)
-    variants, _ = title_variants(args.anilist_id, mapping, log, lazy_anilist(http, log))
+    if is_loose(args.anilist_id):
+        # No ani.zip, AniList or show ids: the typed words and the file's own name make the ask.
+        return subs_external_loose(args, log, http, lang, settings)
     loaded: list = []
 
     def registry() -> indexers.Registry:
@@ -5469,13 +5575,8 @@ def do_subs_external(args, log: Log, settings: dict) -> dict:
             loaded.append(indexers.load(settings, log))
         return loaded[0]
 
-    release_ids, ids_source = playing_show_ids(http, log, settings, args.release_id, registry)
-    # The kind of ani.zip's TMDB id (a movie's is often its series'); this command runs after the play started, so a
-    # week-old list is fetched again here, and only when ani.zip has a TMDB id to check.
-    kinds = fribb.lookup(http, log, args.anilist_id,
-                         refresh_due=bool(anizip.pos_int(((mapping or {}).get("mappings") or {}).get("themoviedb_id"))))
-    plan = extsubs.episode_plan(mapping, args.episode, variants, release_ids=release_ids, ids_source=ids_source,
-                                log=log, **plan_hints(args.anilist_id), tmdb_kind=kinds)
+    plan = external_plan(http, log, settings, args.anilist_id, args.episode, getattr(args, "release_id", None),
+                         registry)
     if args.load:
         return subs_external_load(args, log, http, plan, lang, settings, registry)
     if args.fetch:
@@ -5503,6 +5604,22 @@ def do_subs_external(args, log: Log, settings: dict) -> dict:
         "would_load": [f"{c['service']}: {c['name']}" for c in found["candidates"][:extsubs.TOP_N]],
         "dry_run": True,
     }
+
+
+def external_plan(http: Http, log: Log, settings: dict, anilist_id: int, episode: int, release_id=None,
+                  registry=None) -> dict:
+    """The subtitle databases' plan for one episode of an AniList entry (`extsubs.episode_plan`): ani.zip's ids and
+    titles, the playing release's show ids (`--release-id`, `playing_show_ids`; `registry()` gives the registry when
+    one is named), the kind of ani.zip's TMDB id (Fribb) and the titles cache's hints. `subs external` builds it."""
+    mapping = anizip_mappings(http, log, anilist_id)
+    variants, _ = title_variants(anilist_id, mapping, log, lazy_anilist(http, log))
+    release_ids, ids_source = playing_show_ids(http, log, settings, release_id, registry)
+    # The kind of ani.zip's TMDB id (a movie's is often its series'); this runs after the play started, so a
+    # week-old list is fetched again here, and only when ani.zip has a TMDB id to check.
+    kinds = fribb.lookup(http, log, anilist_id,
+                         refresh_due=bool(anizip.pos_int(((mapping or {}).get("mappings") or {}).get("themoviedb_id"))))
+    return extsubs.episode_plan(mapping, episode, variants, release_ids=release_ids, ids_source=ids_source,
+                                log=log, **plan_hints(anilist_id), tmdb_kind=kinds)
 
 
 def playing_show_ids(http: Http, log: Log, settings: dict, release_id, registry) -> tuple[dict, str]:
@@ -5616,6 +5733,33 @@ def reference_releases_arg(value, log: Log) -> list[dict]:
             for r in refs if isinstance(r, dict) and r.get("indexer") and r.get("release_id") is not None]
 
 
+def reference_releases(reg: indexers.Registry, chosen: dict, ranked: list[dict], episode: int,
+                       episode_unstated: bool) -> list[dict]:
+    """The subtitle databases' timing references for a play (`extsubs.reference_from_releases` reads them): the playing
+    release (not a pack), then up to two same-source releases of the episode, each `{indexer, release_id}` of the
+    indexer its tracks are asked of (`Registry.tracks_ref`); none whose indexer does not offer subtitle tracks."""
+    refs: list[dict] = []
+    chosen_rec = next((c for c in ranked if release_key(c) == release_key(chosen)), chosen)
+    # The ranked record's reading, which knows the entry's season (a season pack is a pack, never a donor).
+    chosen_parsed = chosen_rec.get("parsed") or parse_title(chosen.get("title") or "")
+    chosen_ref = reg.tracks_ref(chosen_rec)
+    if chosen_ref is not None and not chosen_parsed.get("batch"):
+        refs.append(chosen_ref.as_dict())
+    for c in ranked:
+        found = reg.tracks_ref(c)
+        ref = found.as_dict() if found is not None else None
+        if len(refs) >= 3 or ref is None or ref in refs:
+            continue
+        parsed = c.get("parsed") or parse_title(c.get("title") or "")
+        if parsed.get("batch") or not title_matches_episode(c.get("title") or "", episode,
+                                                            any_number=episode_unstated):
+            continue
+        tier, _ = subsmod.donor_tier(chosen_parsed, parsed, chosen_rec, c)
+        if tier <= subsmod.TIER_SAME_SOURCE:
+            refs.append(ref)
+    return refs
+
+
 def spawn_external_worker(log: Log, settings: dict, args, result: dict, ranked: list[dict], mpv: Mpv,
                           nothing_on: bool, donor_unverified: bool) -> dict | None:
     """Start `subs external --load` detached, under this play's trace, and return at once. Never raises.
@@ -5635,26 +5779,8 @@ def spawn_external_worker(log: Log, settings: dict, args, result: dict, ranked: 
         sid = mpv.command("get_property", "sid")
     except StageError:
         sid = None
-    reg = getattr(args, "registry", None) or indexers.Registry()
-    refs: list[dict] = []
-    chosen_rec = next((c for c in ranked if release_key(c) == release_key(chosen)), chosen)
-    # The ranked record's reading, which knows the entry's season (a season pack is a pack, never a donor).
-    chosen_parsed = chosen_rec.get("parsed") or parse_title(chosen.get("title") or "")
-    chosen_ref = reg.tracks_ref(chosen_rec)
-    if chosen_ref is not None and not chosen_parsed.get("batch"):
-        refs.append(chosen_ref.as_dict())
-    for c in ranked:
-        found = reg.tracks_ref(c)
-        ref = found.as_dict() if found is not None else None
-        if len(refs) >= 3 or ref is None or ref in refs:
-            continue
-        parsed = c.get("parsed") or parse_title(c.get("title") or "")
-        if parsed.get("batch") or not title_matches_episode(c.get("title") or "", args.episode,
-                                                            any_number=bool(result.get("episode_unstated"))):
-            continue
-        tier, _ = subsmod.donor_tier(chosen_parsed, parsed, chosen_rec, c)
-        if tier <= subsmod.TIER_SAME_SOURCE:
-            refs.append(ref)
+    refs = reference_releases(getattr(args, "registry", None) or indexers.Registry(), chosen, ranked, args.episode,
+                              bool(result.get("episode_unstated")))
     release = (chosen.get("file") or {}).get("basename") or chosen.get("title") or ""
     # Each value glued to its option: a file named `-Show.S01E04.mkv` given as its own word is read as an
     # option, and the worker exits 2 before anything runs. Every word after the subcommand goes in `OMAANIME_ARGS`
@@ -6503,7 +6629,12 @@ def player_resume(args, log: Log, mpv: Mpv, running: bool) -> dict:
         return {"paused": paused, "window": window, "played": None}
     if media is None:
         raise StageError("player", "mpv is not running", "omarchy-anime player start")
-    argv, env = private_args.command(["--trace", log.trace, "play"], [str(media), str(episode), "--show"])
+    words = [str(media), str(episode), "--show"]
+    release = str(getattr(args, "release", None) or "").lower()
+    if release:
+        # The release the notification named (`ready_play_args`, a loose show's): no pin, as the hold's own choices.
+        words += ["--release", release, "--no-pin"]
+    argv, env = private_args.command(["--trace", log.trace, "play"], words)
     try:
         pid = _spawn_detached(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               start_new_session=True, close_fds=True, env=env).pid
@@ -6710,8 +6841,12 @@ def do_tick(args, log: Log, settings: dict) -> dict:
                                           stream_pos=read.get("stream-pos"), file_size=read.get("file-size"))
     # Before the returns below, which nearly every tick takes: the next episode's download starts two minutes in. It
     # never costs the tick its own work (the position, the watched rule, AniList, `next`): a failure is one line.
+    loose = is_loose(args.anilist_id)
     try:
-        prefetched = prefetch_next(log, args, np_now if names_this else {}, pos, settings)
+        prefetched = ({"episode": None, "reason": "a show found by the viewer's own words is not prefetched: a TorBox "
+                       "play (the one provider a prefetch uses) added the pack's whole torrent, next file included"}
+                      if loose
+                      else prefetch_next(log, args, np_now if names_this else {}, pos, settings))
     except Exception as exc:                             # noqa: BLE001 - logged; the tick goes on without it
         prefetched = {"episode": None, "reason": f"failed: {type(exc).__name__}: {exc}"}
         log.warn("prefetch", "decide", result="FAIL", error=prefetched["reason"],
@@ -6727,6 +6862,8 @@ def do_tick(args, log: Log, settings: dict) -> dict:
            "reason": decision["reason"], "position": entry["pos"], "source": source, "cut": decision["cut"]}
     if prefetched.get("trace"):
         out["prefetch"] = prefetched
+    if loose and playing and not decision["watched"]:
+        loose_restore_menu(log, args, playing)          # (the watched edge below rewrites it anyway)
     if decision["cut"]:
         # The stream ended short of the end. The position above is the resume point; no
         # AniList write, no watched flag, and no `next`, so the service does not auto-advance.
@@ -6742,7 +6879,10 @@ def do_tick(args, log: Log, settings: dict) -> dict:
         # earlier, and `watched` is a one-shot. Without `next` here the service has nothing to
         # advance to and the chain ends. It is already on disk from the threshold tick, so this
         # costs one read and writes nothing.
-        if args.eof and out["already"] and not decision["cut"]:
+        if args.eof and out["already"] and not decision["cut"] and loose:
+            # A loose show's next is file n+1 of the pack on screen (the stamp's, else now-playing's): never another.
+            out["next"] = loose_tick_next(log, args, playing, "eof on an already-watched episode")
+        elif args.eof and out["already"] and not decision["cut"]:
             np = playermod.read_now_playing() or {}
             if np.get("mediaId") == args.anilist_id and np.get("next"):
                 # Not `np["next"]` as stored. That was seeded from the list progress at play
@@ -6755,6 +6895,22 @@ def do_tick(args, log: Log, settings: dict) -> dict:
         return out
     # Flag first: a slow or failed AniList write must not re-fire on the next tick. save_progress queues retries.
     playermod.mark_watched(args.anilist_id, args.episode)
+    if loose:
+        # Watched is kept on this computer (resume.json); a loose show has no AniList entry, so nothing is sent or
+        # queued, and the client refuses its id besides.
+        out["progress"] = {"saved": None, "verified": False, "skipped": "loose"}
+        log.info("progress", "decide", result="SKIP", mediaId=args.anilist_id, episode=args.episode, loose=True,
+                 reason="a show found by the viewer's own words: watched is kept locally, nothing goes to AniList")
+        out["next"] = loose_tick_next(log, args, playing, "the watched edge")
+        if names_this and playing:
+            np = {**np_now, "next": out["next"], "watchedAt": time.time()}
+            playermod.write_now_playing(np)
+            log.info("nowplaying", "advance", result="PASS", next=out["next"], loose=True)
+            # The watched row turns watched in an open menu, as for any show.
+            mpv_client = Mpv(log)
+            if MPV_SOCKET.exists() and mpv_client._try_connect():
+                refresh_loose_panel(log, mpv_client, args.anilist_id, args.episode, playing)
+        return out
     np = playermod.read_now_playing() or {}
     media = np.get("media") if np.get("mediaId") == args.anilist_id else None
     http = Http(log, settings["httpTimeout"])
@@ -7083,6 +7239,8 @@ def main(argv: list[str] | None = None, from_env: int = 0) -> int:
     p.add_argument("--set", dest="set_value", type=float, default=None, metavar="SECONDS",
                    help="sub-delay only: the absolute delay to apply")
     p.add_argument("--reset", action="store_true", help="sub-delay only: back to 0.0")
+    p.add_argument("--release", metavar="INFOHASH", default=None,
+                   help="resume only: the release to play when the player no longer has the episode")
     p = sub.add_parser("tick", help="store the playback position and apply the watched rule (called by the service)")
     p.add_argument("anilist_id", type=int)
     p.add_argument("episode", type=int)
@@ -7153,11 +7311,15 @@ def main(argv: list[str] | None = None, from_env: int = 0) -> int:
                                         "servers, and the indexer add-ons with why any did not load; never prints a "
                                         "token")
     p.add_argument("--refresh", action="store_true", help="ignore the 10-minute cache")
-    p = sub.add_parser("watching", help="Continue Watching (AniList CURRENT list) with next-episode info")
+    p = sub.add_parser("watching", help="Continue Watching (AniList CURRENT list, plus the shows found by name that "
+                                         "are being watched) with next-episode info")
     p.add_argument("--user", help="public AniList username (default: the authenticated user)")
     p.add_argument("--refresh", action="store_true", help="ignore the 5-minute cache")
+    p.add_argument("--loose", action="store_true",
+                   help="also list the shows found by name that are being watched (a shell that draws them asks)")
     p = sub.add_parser("list", help="any of the six AniList lists: list --status PLANNING|PAUSED|COMPLETED|DROPPED|REPEATING|CURRENT")
-    p.add_argument("--status", default="CURRENT", help="MediaListStatus (default CURRENT, i.e. the same thing `watching` prints)")
+    p.add_argument("--status", default="CURRENT",
+                   help="MediaListStatus (default CURRENT: AniList's rows of what `watching` prints)")
     p.add_argument("--user", help="public AniList username (default: the authenticated user)")
     p.add_argument("--refresh", action="store_true", help="ignore the 5-minute cache")
     p = sub.add_parser("top", help="AniList top 100 all-time (SCORE_DESC)")
@@ -7167,6 +7329,12 @@ def main(argv: list[str] | None = None, from_env: int = 0) -> int:
     p = sub.add_parser("search", help="search anime by title")
     p.add_argument("query")
     p.add_argument("--limit", type=int, default=10)
+    p = sub.add_parser("loose", help="the id of a show found by your own words (no AniList entry): made once per set "
+                                     "of words, kept on this computer; no request")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--query", metavar="WORDS", help="the words the show was searched for")
+    which.add_argument("--off", metavar="ID", type=int,
+                       help="take this show off Continue Watching until it is played again (nothing else changes)")
     p = sub.add_parser("media", help="one anime with relations and the user's list entry")
     p.add_argument("anilist_id", type=int)
     p = sub.add_parser("progress", help="write progress to AniList and verify it")
@@ -7270,8 +7438,11 @@ def main(argv: list[str] | None = None, from_env: int = 0) -> int:
             except SystemExit:
                 raise StageError("notify.click", f"the CLI refused the click's words: {words!r}",
                                  "play the episode from Browse") from None
+        loose_gate(args, log)
         if args.cmd == "resolve":
             out = do_resolve(args, log, settings, args.dry_run)
+        elif args.cmd == "loose":
+            out = do_loose(args, log)
         elif args.cmd == "play":
             out = do_play(args, log, settings)
         elif args.cmd == "releases":

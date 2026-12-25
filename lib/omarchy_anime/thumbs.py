@@ -44,6 +44,7 @@ deadline bounds fetch and convert together.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import pathlib
 import re
@@ -122,6 +123,12 @@ def still_blur_path(media_id: int, episode: int) -> pathlib.Path:
 
 def fanart_blur_path(media_id: int) -> pathlib.Path:
     return THUMBS_DIR / str(int(media_id)) / "fanart.blur.jpg"
+
+
+def url_blur_path(url: str) -> pathlib.Path:
+    """The blurred 960x540 JPEG of a show picture known by its URL only (a show found by typed words: its pictures
+    belong to the pack's verified show, not to the loose id, so they are kept by the picture, never by the id)."""
+    return THUMBS_DIR / "web" / f"{hashlib.sha1(str(url).encode('utf-8')).hexdigest()}.blur.jpg"
 
 
 def logo_path(media_id: int, w: int, h: int) -> pathlib.Path:
@@ -287,8 +294,8 @@ def convert_forms(src: pathlib.Path, media_id: int, episode: int, w: int, h: int
 
 
 def convert_fanart_blur(src: pathlib.Path, media_id: int, timeout_s: float = FFMPEG_TIMEOUT_S,
-                        log: Log | None = None) -> bool:
-    dest = fanart_blur_path(media_id)
+                        log: Log | None = None, dest: pathlib.Path | None = None) -> bool:
+    dest = fanart_blur_path(media_id) if dest is None else dest
     args = ["-vf", f"scale={BACKDROP_W}:{BACKDROP_H},gblur=sigma={_sigma(BACKDROP_W)}",
             "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "-q:v", "3", _part(dest).name]
     return _run_ffmpeg(src, args, [(dest, None)], timeout_s=timeout_s, log=log)

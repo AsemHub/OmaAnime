@@ -67,6 +67,8 @@ Item {
   property bool parked: false
   property string subLang: ""
   property var nowPlaying: null         // now-playing.json or null
+  property var tvmazeSeen: null         // `tvmazePictures` in the last status answer (`Logic.tvmazeSwitch`)
+  property string looseLoadSeen: ""     // the last loose load Continue Watching was read again for (`looseLoadKey`)
   // The episode the player last had loaded, `{mediaId, episode, at}` (`at`: when this Service first saw it, ms), kept
   // after the player closes: Browse's episode cursor follows it (`Model.cursorAfterPlay`).
   property var lastPlayed: null
@@ -1414,11 +1416,12 @@ Item {
   }
 
   function playNext(entry) {
-    if (!entry || !entry.media) return
-    // Nothing for an entry that is not out, whatever `next` says (`Logic.nextToPlay`).
-    var ep = Logic.nextToPlay(entry)
-    if (!ep) return
-    play(entry.media.id, ep)
+    // Nothing for an entry that is not out, whatever `next` says; a show found by name plays its next file with the
+    // pack's hash, or nothing (`Logic.entryPlay`).
+    var p = Logic.entryPlay(entry)
+    if (!p) return
+    if (p.release) play(p.mediaId, p.episode, p.release)
+    else play(p.mediaId, p.episode)
   }
 
   function formatTime(seconds) {
@@ -1671,12 +1674,22 @@ Item {
         : ""
       root.subLang = s["current-tracks/sub/lang"] ? String(s["current-tracks/sub/lang"]) : ""
       root.nowPlaying = s.nowPlaying && typeof s.nowPlaying === "object" ? s.nowPlaying : null
+      // A loose play just loaded (another file or pack of a show found by name): Continue Watching is read again, so
+      // its row names the pack now played last and never plays the one before (a local read, AniList's list cached).
+      var looseKey = Logic.looseLoadKey(root.nowPlaying)
+      if (looseKey !== "" && looseKey !== root.looseLoadSeen) {
+        root.looseLoadSeen = looseKey
+        root.refreshWatching()
+      }
       var np = root.nowPlaying, lp = root.lastPlayed
       if (np && Number(np.mediaId) > 0 && Number(np.episode) > 0
           && !(lp && lp.mediaId === Number(np.mediaId) && lp.episode === Number(np.episode)))
         root.lastPlayed = { mediaId: Number(np.mediaId), episode: Number(np.episode), at: Date.now() }
       root.resume = s.resume && typeof s.resume === "object" ? s.resume : null
       if (s.settings && typeof s.settings === "object") root.settings = s.settings
+      var pictures = Logic.tvmazeSwitch(s.settings, root.tvmazeSeen)
+      root.tvmazeSeen = pictures.on
+      if (pictures.changed) root.refreshWatching()
       if (s.settingsSource && typeof s.settingsSource === "object") root.settingsSource = s.settingsSource
       // Only when this run is newer than the last write we made.
       if (s.settingsEntry && typeof s.settingsEntry === "object"
@@ -2101,11 +2114,12 @@ Item {
       if (an.play) {
         root.lastAdvance = { mediaId: an.mediaId, episode: an.episode }
         root.logEvent(root.newTrace("autonext"), "autonext",
-                      { mediaId: an.mediaId, episode: an.episode, from: r.episode })
+                      { mediaId: an.mediaId, episode: an.episode, from: r.episode, release: an.release || null })
         // Set only around this call: `play()` returns early while another play runs, and a flag
         // left set would make the viewer's next manual play count as auto-next.
         root.pendingAutoNext = true
-        root.play(an.mediaId, an.episode)
+        // `an.release` only for a show found by typed words: its pack (undefined, as before, for any other show).
+        root.play(an.mediaId, an.episode, an.release)
         root.pendingAutoNext = false
       }
     }
@@ -2159,9 +2173,17 @@ Item {
   // warms again on open (cheap: a warm with nothing to do costs ~12 ms of Python), which is what
   // picks up a show added to the list later.
   property bool coversWarmed: false
-  function warmCovers() {
-    if (!bin || coversWarmed) return
+  // A show found by name whose pack has just been tied to a show (its first verified subtitle file, during a play):
+  // its pictures are due after the warm above. One more warm while such a row waits, at most every five minutes
+  // (`Logic.looseArtWarmDue`): a row a warm's budget did not reach is asked again by the next one, and the CLI caches
+  // every answer (a failure too), so a row stops asking once a warm has reached it.
+  property real looseArtWarmedAt: 0
+  function warmCovers(rows) {
+    if (!bin) return
+    var due = Logic.looseArtWarmDue(Logic.looseArtPending(rows), looseArtWarmedAt, Date.now())
+    if (coversWarmed && !due) return
     coversWarmed = true
+    if (due) looseArtWarmedAt = Date.now()
     Quickshell.execDetached(Bound.detached("covers-warm",
                                            [bin, "covers", "warm", "--view", "watching", "--budget", "20"]))
   }
@@ -2172,7 +2194,8 @@ Item {
       watchingStale = true
       return
     }
-    watchingProc.command = [bin, "watching"]
+    // `--loose`: this Service draws the rows of shows found by name (an older shell, which cannot, never gets one).
+    watchingProc.command = [bin, "watching", "--loose"]
     watchingProc.running = true
   }
 
@@ -2224,7 +2247,7 @@ Item {
       root.watchingFailure = null
       root.watchingSaved = Logic.listAnswerStale(list)
       root.noteWatchingState(null, rows.length, root.watchingSaved)
-      root.warmCovers()
+      root.warmCovers(rows)
     }
     onExited: function () {
       if (!root.watchingStale) return

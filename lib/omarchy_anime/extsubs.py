@@ -1018,8 +1018,14 @@ def _record_tie(log: Log | None, service: str, step: str, plan: dict, name: str,
     why a file is offered without searching again."""
     if step != "title":
         return {"show_tie": "query", "show_tie_why": None, "show_ids": None}
-    tie, why = show_tie(plan, ids)
+    if plan.get("loose"):
+        # No entry, so no id ties a file; OpenSubtitles' hash match does (the file was made for this video).
+        tie, why = ("moviehash", "OpenSubtitles matched the file to this video's hash") if ids.get("moviehash_match") \
+            else ("none", LOOSE_UNTIED)
+    else:
+        tie, why = show_tie(plan, ids)
     record = {k: ids.get(k) for k in ("imdb", "tmdb", "type", "shows")}
+    record["title"] = _cut(str(ids.get("title") or "")) or None
     if log:
         log.info(f"extsubs.{service}", "show_id", result={"other": "DROP", "none": "UNTIED"}.get(tie, "PASS"),
                  step=step, name=_cut(name), tie=tie, record=record,
@@ -1113,7 +1119,8 @@ def os_candidates(records: list[dict], plan: dict, lang: str, step: str,
         _log_year(log, "opensubtitles", step, name, why)
         tied = {}
         if ok:
-            tied = _record_tie(log, "opensubtitles", step, plan, name, os_show_ids(rec))
+            tied = _record_tie(log, "opensubtitles", step, plan, name,
+                               {**os_show_ids(rec), "moviehash_match": a.get("moviehash_match") is True})
             if tied["show_tie"] == "other":
                 ok, why = False, tied["show_tie_why"]
         if not ok:
@@ -1127,7 +1134,7 @@ def os_candidates(records: list[dict], plan: dict, lang: str, step: str,
                      "trusted": bool(a.get("from_trusted")), "format": "srt",
                      "season": se, "episode": ep, "url": None, "zip": False, "pack": False, "check": why,
                      "step": step, "code": code, "region_rank": region_rank(lang, "opensubtitles", code),
-                     **tied})
+                     **({"moviehash_match": a.get("moviehash_match") is True} if plan.get("loose") else {}), **tied})
     _log_dropped(log, "opensubtitles", step, names)
     return kept, dropped
 
@@ -1228,12 +1235,23 @@ def dedupe(cands: list[dict]) -> tuple[list[dict], list[tuple[dict, dict]]]:
 # ----------------------------------------------------------------------------- the search
 
 def _title_query(service: str, plan: dict) -> dict:
+    """The title step's parameters. A show found by typed words (`plan["loose"]`): the typed words, the season only
+    when the played file's name states one (else the episode alone, its number in the pack), and OpenSubtitles gets
+    the stream's `moviehash` in the same request (its OpenAPI: a `moviehash_match` field is then added to each file,
+    matches first). OpenSubtitles' text is sent in lower case, as its best practices ask and as measured."""
+    loose = bool(plan.get("loose"))
     if service == "subdl":
         q = {"film_name": plan["title"]}
     else:
-        q = {"query": plan["title"]}
+        q = {"query": plan["title"].lower() if loose else plan["title"]}
+        if loose and plan.get("moviehash"):
+            q["moviehash"] = plan["moviehash"]
     if not plan["movie"]:
-        q.update({"season_number": plan["season"] or 1, "episode_number": plan["season_episode"] or plan["episode"]})
+        if loose and plan["season"] is None:
+            q["episode_number"] = plan["episode"]
+        else:
+            q.update({"season_number": plan["season"] or 1,
+                      "episode_number": plan["season_episode"] or plan["episode"]})
     return q
 
 
@@ -1353,8 +1371,11 @@ def file_path(service: str, file_id: str, fmt: str) -> Path:
     return ext_dir() / service / f"{safe}.{'ass' if fmt in ('ass', 'ssa') else 'srt'}"
 
 
-def search_cache_path(anilist_id: int, episode: int, lang: str) -> Path:
-    return ext_dir() / "search" / f"{int(anilist_id)}-{int(episode)}-{lang}.json"
+def search_cache_path(anilist_id: int, episode: int, lang: str, file_key: str = "") -> Path:
+    """One answer per (show, episode, language); a loose play's also per played file (`file_key`, its moviehash or
+    name): two packs of one show found by words number their files alike, and the hash is part of the ask."""
+    tail = f"-{re.sub(r'[^A-Za-z0-9]+', '', file_key)[:32]}" if file_key else ""
+    return ext_dir() / "search" / f"{int(anilist_id)}-{int(episode)}-{lang}{tail}.json"
 
 
 # -- quota
@@ -1651,7 +1672,7 @@ def _search_cached(http: Http, log: Log, plan: dict, lang: str, anilist_id: int,
     """`search`, cached 24 h per (show, episode, language). Ranking is recomputed from the cached
     candidates, because it depends on the playing release. An answer names the ids it was searched with (`ids`); one
     searched with other ids (a TMDB id the kinds have since left out) is searched again."""
-    path = search_cache_path(anilist_id, plan["episode"], lang)
+    path = search_cache_path(anilist_id, plan["episode"], lang, plan.get("file_key") or "")
     hit = cached_json(path, SEARCH_TTL_S)
     ids = {"tmdb": plan.get("tmdb"), "imdb": plan.get("imdb")}
     if isinstance(hit, dict) and isinstance(hit.get("ids"), dict) and hit["ids"] != ids:
@@ -1684,6 +1705,163 @@ def _search_cached(http: Http, log: Log, plan: dict, lang: str, anilist_id: int,
             log.warn("extsubs.search", "cache_write", result="FAIL", path=str(path), error=str(exc),
                      suggest="the search is used this play and asked again next play")
     return {"candidates": found["candidates"], "services": services, "lang": lang, "cached": False}
+
+
+# -- a show found by typed words
+#
+# It has no entry, so no id ties a file found by name to it, and the databases answer other shows by name too
+# (measured: one show's name asked of OpenSubtitles also answered its spin-off's files). Over 4,096 wrong pairs
+# (another episode, another show), `offset_decision` verified none: the highest match ratio was 0.215, under its
+# 0.30; 54 of 72 right files were verified (measured). So a file found by name is turned on only with
+# evidence it belongs to this video: its cues align with the file's own text track (`mkvcues`) over most of the
+# episode, or OpenSubtitles matched the stream's hash. Every other file is offered, never turned on.
+
+LOOSE_UNTIED = "found by name for a show found by typed words; nothing ties it to this video"
+# A verified alignment must also cover at least half of the episode (`subs.match_spread`): another episode of the same
+# fansub pack aligns on its opening alone (a stress run: 20 such pairs verified at 0.46-0.83, each in 1 of 5
+# buckets). Frozen before held-out scoring: 5-minute buckets of at least 5 cues, a bucket landed at
+# 30 %, spread >= 0.5; a file with fewer than 3 such buckets cannot show it covers the episode and is offered.
+LOOSE_MIN_SPREAD = 0.5
+LOOSE_MIN_BUCKETS = 3
+# A typeset-dense reference (a fansub track whose signs and songs are many events a minute) aligns with another episode
+# of its own release however the alignment is read: held out after the spread rule was frozen, 3 of 26 wrong pairs of
+# two such packs still passed it. Density counts distinct start times a minute over the track's span, the unit a
+# stream reference has (its Cues hold one time per start; sign and karaoke layers share starts). Measured that way:
+# two of the three dense packs at 34.8-37.4 and 69.9-74.6; every other file of the corpus (154, the stream's own SRT
+# tracks included) at most 21.6. The third dense pack (13.2-14.7) is not told apart this way: such a track rests on
+# the spread rule alone (held out: its 13 wrong pairs, 7 unverified and 6 refused by the spread).
+LOOSE_MAX_REFERENCE_DENSITY = 28.0
+
+
+def loose_plan(words: str, title: str, file_name: str, number: int, *, moviehash: str | None = None) -> dict:
+    """The databases' ask for a loose play: the typed words (and the record's title when it differs) as the name;
+    the season and episode the played file's own name states in a season code (`S01E01`), else its number in the
+    pack with no season. No ids: only the title step runs (`search_service`)."""
+    from .score import episode_reading
+    stem = str(file_name or "").rsplit("/", 1)[-1]
+    stem = stem.rsplit(".", 1)[0] if "." in stem else stem
+    codes = [(s, sorted(nums)) for s, nums in episode_reading(stem).codes if s is not None and nums]
+    if codes:
+        season, episode, numbering = codes[0][0], codes[0][1][0], "the file's season code"
+    else:
+        season, episode, numbering = None, int(number), "the file's number in the pack"
+    # The played file's own show words when they hold the typed ones (`Lantern Grove Chronicles` for "Lantern Grove"):
+    # the databases name files the way releases do, and the name check reads extra words as another show's.
+    own = _show_words(clean_name(stem))
+    typed = [str(v or "").strip() for v in (words, title)]
+    held = bool(own) and any(t and _compact(t) in _compact(own) for t in typed)
+    variants = list(dict.fromkeys(v for v in (*typed, own if held else "") if v))
+    target = episode_target(episode, title_season=season) if season is not None else episode_target(episode)
+    return {"episode": episode, "movie": False, "movie_from": [], "format_from": {}, "tmdb": None, "imdb": None,
+            "ids_from": {"tmdb": None, "imdb": None}, "tmdb_kind": {}, "season": season,
+            "season_episode": episode if season is not None else None, "absolute": None, "numbering": numbering,
+            "years": [], "years_from": None, "sequel": False, "sequel_from": None,
+            "title": variants[0] if variants else "", "variants": variants, "target": target, "loose": True,
+            "moviehash": moviehash, "file_key": moviehash or re.sub(r"[^A-Za-z0-9]+", "", stem)[-32:],
+            "pack_number": int(number)}
+
+
+def spread_of(h: dict, reference: list[float] | None) -> tuple[float, int, int]:
+    """`subs.match_spread` of a downloaded file at its estimated offset (`(0, 0, 0)` with no reference)."""
+    from .subs import match_spread
+    if not reference or not h.get("cue_starts"):
+        return 0.0, 0, 0
+    return match_spread(h["cue_starts"], reference, float(h.get("offset") or 0.0))
+
+
+def cue_density(cues: list[float] | None) -> float:
+    """Distinct cue start times a minute over the track's span (first to last start); 0 for fewer than two. Distinct,
+    because a stream reference (the Cues) holds one time per start, and a file's layers often share one."""
+    starts = set(cues or ())
+    if len(starts) < 2:
+        return 0.0
+    span = (max(starts) - min(starts)) / 60.0
+    return round(len(starts) / max(span, 1.0), 1)
+
+
+def spread_passes(h: dict, reference: list[float] | None) -> bool:
+    """The frozen spread rule: at least `LOOSE_MIN_BUCKETS` buckets read, and at least `LOOSE_MIN_SPREAD` of them
+    landed."""
+    share, _, read = spread_of(h, reference)
+    return read >= LOOSE_MIN_BUCKETS and share >= LOOSE_MIN_SPREAD
+
+
+def by_name_gate(log: Log, h: dict, reference: list[float] | None) -> str:
+    """Decide one downloaded file of a loose play, after `time_against`: `"moviehash"` (OpenSubtitles matched the
+    stream's hash: made for this video, loaded at its verified offset or unshifted), `"cues"` (`offset_decision`
+    verified it against the file's own track: loaded at its offset), else `"none"` (offered, never turned on). A file
+    the gate passes is tied (`show_tie`), so `load_into_player` may select it; one it does not stays `untied`. Never
+    the normal path's "no reference: load unshifted". One `extsubs.gate decide` line, with the offset and spread as
+    measured (a refusal then resets the offset the file loads at)."""
+    measured_offset = h.get("offset")
+    if reference and h.get("cue_starts") and h.get("timing_verified") is False:
+        # `offset_decision` resets a refused file's offset to 0; the line says where the estimate put it.
+        measured_offset = estimate_offset(h["cue_starts"], reference, EXTERNAL_MAX_OFFSET_S)[0]
+    measured_spread = spread_of(h, reference)[0] if reference and h.get("timing_verified") is True else None
+    if h.get("show_tie") == "moviehash":
+        rule = "moviehash"
+        if h.get("timing_verified") is not True:
+            h.update(offset=0.0, timing_verified=True, reason="OpenSubtitles matched this video's hash")
+    elif h.get("timing_verified") is True and cue_density(reference) > LOOSE_MAX_REFERENCE_DENSITY:
+        rule = "none"
+        h.update(show_tie="none", timing_verified=False, offset=0.0,
+                 show_tie_why=f"the file's own track is typeset-dense ({cue_density(reference):g} cues a minute, over "
+                              f"{LOOSE_MAX_REFERENCE_DENSITY:g}): its alignment cannot tell this episode from another "
+                              f"of the same release")
+    elif h.get("timing_verified") is True and spread_passes(h, reference):
+        rule = "cues"
+        share, landed, read = spread_of(h, reference)
+        h["show_tie"] = "cues"
+        h["show_tie_why"] = (f"its cues align with the file's own track: {h.get('match_ratio') or 0:.0%} at "
+                             f"{float(h.get('offset') or 0):+.2f} s, in {landed} of {read} parts of the episode")
+    elif h.get("timing_verified") is True:
+        rule = "none"
+        share, landed, read = spread_of(h, reference)
+        h.update(show_tie="none", timing_verified=False, offset=0.0,
+                 show_tie_why=(f"its cues align in only {landed} of {read} parts of the episode (need half): an "
+                               f"opening or ending typeset alike in every episode, not this episode's lines"
+                               if read >= LOOSE_MIN_BUCKETS else
+                               f"it has {read} part(s) of the episode with enough cues to read (need "
+                               f"{LOOSE_MIN_BUCKETS}): its alignment cannot show it covers the episode"))
+    else:
+        rule = "none"
+        h["show_tie"] = "none"
+        h["show_tie_why"] = ("no timing reference could be read from the played file" if not reference else
+                             f"its cues do not align with the file's own track ({h.get('reason') or 'not verified'})")
+    log.info("extsubs.gate", "decide", result="PASS" if rule != "none" else "OFFER", rule=rule,
+             service=h.get("service"), file_id=h.get("file_id"), name=_cut(str(h.get("name") or "")),
+             match_ratio=h.get("match_ratio"), offset=measured_offset, loads_at=h.get("offset"),
+             reference=len(reference or []), spread=measured_spread, reference_density=cue_density(reference),
+             moviehash_match=bool(h.get("moviehash_match")), show_ids=h.get("show_ids"),
+             reason=h.get("show_tie_why"),
+             outcome="loaded and turned on if it ranks first" if rule != "none" else
+                     "offered in the subtitle list as unverified, never turned on")
+    return rule
+
+
+GATE_RULES = ("cues", "moviehash")
+
+
+def verified_identity(tracks: list[dict]) -> dict | None:
+    """The show a loose play's verified files name, for its pictures: only a file `by_name_gate` passed (`show_tie`
+    `cues` or `moviehash`), never one offered as unverified, a copy the dedupe dropped (it was not timed) or the typed
+    words. `{state: "ok", imdb, tmdb, type, kind, title, service, file_id, rule, name}` from the first such file (rank
+    order) whose record names an IMDb id; `{state: "conflict", imdbs}` when two such files name different shows; None
+    when no file passed or none that passed names an IMDb id."""
+    passed = [t for t in tracks or [] if isinstance(t, dict) and t.get("show_tie") in GATE_RULES]
+    named = [t for t in passed if _imdb_number((t.get("show_ids") or {}).get("imdb"))]
+    imdbs = sorted({_imdb_number(t["show_ids"]["imdb"]) for t in named})
+    if len(imdbs) > 1:
+        return {"state": "conflict", "imdbs": imdbs,
+                "files": [{"service": t.get("service"), "file_id": t.get("file_id"),
+                           "imdb": _imdb_number(t["show_ids"]["imdb"])} for t in named]}
+    if not named:
+        return None
+    t = named[0]
+    ids = t["show_ids"]
+    return {"state": "ok", "imdb": imdbs[0], "tmdb": _pos_int(ids.get("tmdb")), "type": ids.get("type"),
+            "kind": _record_kind(ids.get("type")), "title": ids.get("title"), "service": t.get("service"),
+            "file_id": t.get("file_id"), "rule": t.get("show_tie"), "name": _cut(str(t.get("name") or ""))}
 
 
 def prepare(http: Http, log: Log, plan: dict, lang: str, anilist_id: int, *, playing_title: str = "",
@@ -1745,6 +1923,8 @@ def prepare(http: Http, log: Log, plan: dict, lang: str, anilist_id: int, *, pla
     reference = usable_reference(log, reference, [h["cues"] for h in have])
     for h in have:
         h.update(time_against(log, h, h.pop("_cues"), reference))
+        if plan.get("loose"):
+            by_name_gate(log, h, reference)
     tracks = sorted(have, key=rank_key, reverse=True)
     for t in tracks:
         t["path"] = _placed(log, anilist_id, plan["episode"], lang, t)
@@ -1873,6 +2053,13 @@ def reference_from_releases(log: Log, track_source, releases: list[dict]) -> tup
 SERVICE_NAMES = {"subdl": "Subdl", "opensubtitles": "OpenSubtitles"}
 
 
+def shift_words(offset) -> str:
+    """`+0.03`, `-0.17`, `+113.8`, `+2.0`: the offset to the hundredth of a second as measured, without trailing zeros
+    past the first decimal (one decimal printed +0.03 s as "+0.0")."""
+    text = f"{float(offset):+.2f}"
+    return text[:-1] if text.endswith("0") else text
+
+
 def track_title(lang: str, t: dict) -> str:
     """mpv's track title names the language, the source and the timing state."""
     from .subs import language_name
@@ -1885,7 +2072,7 @@ def track_title(lang: str, t: dict) -> str:
     if t.get("machine"):
         parts.append("machine-translated")
     if t.get("timing_verified") and t.get("offset"):
-        parts.append(f"shifted {t['offset']:+.1f} s")
+        parts.append(f"shifted {shift_words(t['offset'])} s")
     elif not t.get("timing_verified"):
         parts.append("unverified")
     if untied(t):
@@ -1900,7 +2087,7 @@ def external_badge(lang: str, t: dict, added: int) -> str:
     if t.get("machine"):
         line += " · machine-translated"
     if t.get("timing_verified") and t.get("offset"):
-        line += f" · shifted {t['offset']:+.1f} s"
+        line += f" · shifted {shift_words(t['offset'])} s"
     elif not t.get("timing_verified"):
         line += " · timing unverified — nudge it below"
     if added > 1:

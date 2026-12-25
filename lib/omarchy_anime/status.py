@@ -41,7 +41,7 @@ SHEET_SETTINGS = ("subtitleLanguage", "subtitleFallbackLanguage", "subtitlePolic
                   "subtitleFont",
                   "watchedThreshold", "subtitleSyncMaxOffset", "pollIntervalSec", "maxTitleWidth",
                   "autoNext", "prefetchNext", "showTitleInBar", "showCompletedInTop", "allowBatches",
-                  "sideloadSubtitles")
+                  "sideloadSubtitles", "tvmazePictures")
 # Behind the sheet's **Advanced** disclosure, and editable there — hosts, lists and
 # budgets, not knobs turned during an episode. Before that these were `READ_ONLY_SETTINGS`: the
 # sheet printed them and told the user to go and create a JSON file by hand, which answers

@@ -127,6 +127,11 @@ Item {
   property var airingSaved: null
   property var searchList: []
   property bool searchLoading: false
+  // The words the last search asked (after the debounce), which the Search tab's own row offers to look up as releases
+  // (`Model.looseSearchRow`), and that row's run: `loose` gives the words' id, then the picker opens on it.
+  property string looseWords: ""
+  property string looseError: ""
+  property string looseAsked: ""
 
   // Seeded from the widget setting, `c` overrides it for the session.
   property bool showCompleted: false
@@ -167,7 +172,18 @@ Item {
   readonly property var pickerData: service && service.pickerData
       && Number(service.pickerData.anilist_id) === pickerMediaId
       && Number(service.pickerData.episode) === pickerEpisode ? service.pickerData : null
-  readonly property var pickerItems: Model.pickerItems(pickerData, pickerData ? pickerData.pinned : null)
+  // A show found by the viewer's own words (`Model.isLoose`): its list is the show's, its rows say whether they play,
+  // and a pack's Enter opens its episodes (`looseStep`, the release's hash; "" on the releases). `looseSay` is why the
+  // row under the cursor cannot play, said in place of a play; `looseReturn` the release row the episodes came from.
+  readonly property bool pickerLoose: Model.isLoose(pickerMediaId)
+  property string looseStep: ""
+  property int looseReturn: 0
+  property string looseSay: ""
+  readonly property var looseEpisodes: pickerLoose && looseStep !== ""
+                                       ? Model.looseEpisodeItems(pickerData, looseStep) : []
+  readonly property bool looseStepShown: looseEpisodes.length > 0
+  readonly property var pickerItems: !pickerLoose ? Model.pickerItems(pickerData, pickerData ? pickerData.pinned : null)
+                                     : looseStepShown ? looseEpisodes : Model.loosePickerItems(pickerData)
   // The question a pick of a rejected row asks before it plays (`Model.pickerDecide`): `{hash, text, reason}`, null
   // when none is asked. A new list (a refresh, another episode, a failed pick's reload) drops it unanswered.
   property var pickerConfirm: null
@@ -176,7 +192,20 @@ Item {
     var first = Model.pickerFirst(pickerItems)
     if (pickerIndex >= pickerItems.length || !pickerItems[pickerIndex] || pickerItems[pickerIndex].kind !== "row")
       pickerIndex = Math.max(0, first)
+    // A loose list as it arrives, once per answer and step: the cursor on the release played last
+    // (`Model.looseReleaseStart`), or, with its episodes shown (`r` there, or opened from its Continue Watching row),
+    // on the episode it is on (`Model.looseEpisodeStart`). The step counts too: an answer can be drawn as the release
+    // list for one evaluation before the step's binding catches up (seen live: the cursor kept the release
+    // row's index). `loosePick` and `looseBack` set their own cursor after this runs.
+    if (pickerLoose && pickerData && (pickerData !== looseStartedFor || looseStepShown !== looseStartedStep)) {
+      looseStartedFor = pickerData
+      looseStartedStep = looseStepShown
+      pickerIndex = looseStepShown ? Model.looseEpisodeStart(pickerItems)
+                                   : Math.max(0, Model.looseReleaseStart(pickerItems))
+    }
   }
+  property var looseStartedFor: null
+  property bool looseStartedStep: false
 
   // The rows are the manifest's own `barWidget.schema`. `publicPluginManifest` deletes only the
   // three `__` keys (shell.qml:316-324), so `barWidget` survives injection — verified live.
@@ -410,6 +439,14 @@ Item {
 
   function openPicker(mediaId, episode, refresh) {
     if (!root.service || !(Number(mediaId) > 0) || !(Number(episode) > 0)) return
+    // A loose show's list is the show's, kept as its episode 1, wherever the picker is opened from (a refused play of
+    // episode 3, the player's `p`): the answer then matches the sheet.
+    if (Model.isLoose(mediaId)) episode = 1
+    if (Number(mediaId) !== root.pickerMediaId || refresh !== true) {
+      root.looseStep = ""
+      root.looseReturn = 0
+    }
+    root.looseSay = ""
     if (root.settingsOpen) {
       root.settingsAlone = false        // the picker is on the overlay, so the overlay stays
       root.closeSettings("picker")
@@ -420,6 +457,9 @@ Item {
     root.pickerConfirm = null
     root.pickerOpen = true
     pickerField.text = ""
+    // The picker's keys are the list's: opened from the Search field (its own row's Enter), the keyboard leaves the
+    // field, or j/k and Enter would be typed into it under the sheet.
+    Qt.callLater(function () { if (root.opened && root.pickerOpen) keyCatcher.forceActiveFocus() })
     root.svc.loadReleases(mediaId, episode, refresh === true)
     root.svc.logEvent(root.svc.newTrace("picker"), "ui.picker.open",
                       { mediaId: Number(mediaId), episode: Number(episode), refresh: refresh === true,
@@ -429,9 +469,16 @@ Item {
   function closePicker() {
     if (!root.pickerOpen) return
     root.pickerOpen = false
+    root.looseStep = ""
+    root.looseSay = ""
     root.pickerConfirm = null
     if (root.detailOpen) root.loadPin()
-    Qt.callLater(function () { if (root.opened) keyCatcher.forceActiveFocus() })
+    // Back where the viewer was: the Search field on Search (typing goes on there), else the list's keys.
+    Qt.callLater(function () {
+      if (!root.opened) return
+      if (root.view === "search" && !root.detailOpen) searchField.forceActiveFocus()
+      else keyCatcher.forceActiveFocus()
+    })
   }
 
   // `/`: the viewer's own words, searched by the indexer add-ons that offer text search;
@@ -446,6 +493,7 @@ Item {
 
   function pickerMove(delta) {
     root.pickerIndex = Model.pickerStep(root.pickerItems, root.pickerIndex, delta)
+    root.looseSay = ""
   }
 
   // Enter: exactly this release. A rejected row that is not this episode of this show asks first
@@ -455,6 +503,10 @@ Item {
   // (Service.pickerWanted).
   function pickerPlay(confirmHash, askTrace) {
     if (!root.service) return
+    if (root.pickerLoose) {
+      root.loosePick()
+      return
+    }
     var item = root.pickerItems[root.pickerIndex]
     var d = Model.pickerDecide(root.pickerItems, root.pickerIndex, root.pickerData, root.pickerEpisode, confirmHash)
     if (!d) return
@@ -478,6 +530,68 @@ Item {
                                               release: d.play, rejected: item.dim, reason: d.reason,
                                               confirmed: d.confirmed, askTrace: d.confirmed ? (askTrace || null) : null,
                                               index: root.pickerIndex })
+  }
+
+  // Enter on a loose show's list: a release opens its episodes (or, one file, plays), an episode plays, and a release
+  // that cannot play says why instead (a play would open the player first, then fail).
+  function loosePick() {
+    var item = root.pickerItems[root.pickerIndex]
+    var d = Model.loosePlayWords(root.pickerItems, root.pickerIndex, root.pickerData, root.pickerMediaId,
+                                 root.looseStepShown)
+    if (!d || !item) return
+    if (d.say) {
+      root.looseSay = d.say
+      root.svc.logEvent(root.svc.newTrace("picker"), "ui.loose.cannot", { mediaId: root.pickerMediaId,
+                                                                            release: item.hash, why: item.why })
+      return
+    }
+    if (d.episodes) {
+      root.looseReturn = root.pickerIndex
+      root.looseStep = d.episodes
+      root.pickerIndex = Model.looseEpisodeStart(root.looseEpisodes)
+      root.svc.logEvent(root.svc.newTrace("picker"), "ui.loose.episodes",
+                        { mediaId: root.pickerMediaId, release: d.episodes, listed: root.looseEpisodes.length,
+                          selected: root.pickerIndex + 1 })
+      return
+    }
+    // The play's words are the model's (`loosePlayWords`: the id, the episode row's own n, the release's hash).
+    var trace = root.svc.play(d.play.mediaId, d.play.n, d.play.hash)
+    if (!trace) return
+    root.playPending = true
+    root.svc.logEvent(trace, "browse.pick", { mediaId: d.play.mediaId, episode: d.play.n, release: d.play.hash,
+                                              loose: true, index: root.pickerIndex })
+    // The list's marks are this play's to change: the next visit asks again from the Search row (a refused play
+    // reopens the list itself, `pickerWanted`), so no stale list waits behind the overlay.
+    root.closePicker()
+  }
+
+  // Escape in a loose show's episodes: back to its releases, on the row they came from.
+  function looseBack() {
+    var hash = root.looseStep
+    root.looseStep = ""
+    var at = Model.pickerIndexOf(root.pickerItems, hash)
+    root.pickerIndex = at >= 0 ? at : Math.max(0, Model.pickerFirst(root.pickerItems))
+  }
+
+  // What decides whether the `loose` answer still applies (`Model.looseAnswer`).
+  function looseState() {
+    return { asked: root.looseAsked, words: root.looseWords, opened: root.opened, view: root.view,
+             playing: root.playPending || (!!root.service && root.service.busy !== "") }
+  }
+
+  // Enter on the Search tab's own row: the words' loose id (`loose`, no request), then the picker on it. One run at a
+  // time; an answer for words the viewer has left, or after the overlay closed, opens nothing.
+  function openLoose(words) {
+    var w = String(words || "").trim()
+    // One Enter, one play: a second Enter while that play starts opens no list behind it.
+    if (!bin || w === "" || looseProc.running || root.looseState().playing) return
+    root.looseError = ""
+    root.looseAsked = w
+    var trace = root.service ? root.svc.newTrace("loose") : ""
+    looseProc.trace = trace
+    if (root.service) root.svc.logEvent(trace, "ui.loose.ask", { words: w.length, view: root.view })
+    root.logic.cliOn(looseProc, trace ? [bin, "--trace", trace, "loose"] : [bin, "loose"], ["--query", w])
+    looseProc.running = true
   }
 
   // The ask's Enter, or a click on it: the row it asked about, wherever the cursor is now (a mouse drift moves it).
@@ -660,7 +774,11 @@ Item {
     // otherwise the first keystrokes are read as list commands and Escape closes the overlay.
     Qt.callLater(function () {
       if (!root.opened) return
-      if (root.view === "search" && !root.detailOpen) {
+      // The release picker, however it was summoned (the popout's Choose a release, the player's `p`, the IPC
+      // `picker`), takes the keyboard: on Search the field would otherwise take j and Enter under the sheet.
+      if (root.pickerOpen) {
+        keyCatcher.forceActiveFocus()
+      } else if (root.view === "search" && !root.detailOpen) {
         searchField.forceActiveFocus()
         searchField.selectAll()
       } else {
@@ -721,15 +839,18 @@ Item {
 
   // ------------------------------------------------------------------- row models
   // Each view maps its CLI payload through BrowseModel.js and then into one delegate shape:
-  //   { mediaId, episode, rankText, cover, title, caption, right, rewatch }
+  //   { mediaId, episode, rankText, cover, initial, title, caption, right, rewatch }
   readonly property var watchingRows: {
     var out = []
     if (!service || !Model.isList(service.watching)) return out
     for (var i = 0; i < service.watching.length; i++) {
       var r = Model.rowText(service.watching[i], nowMs)
       if (!r.mediaId) continue
+      // `play`: what Enter plays on a show found by name (its pack's hash with it); null on an AniList row, whose
+      // Enter plays `mediaId`/`episode` as it always did (`Logic.rowPlay`). Never `loose`: that is the Search row's.
       out.push({ mediaId: r.mediaId, episode: r.episode, rankText: "", cover: r.cover,
-                 title: r.title, caption: "", right: r.detail, rewatch: r.rewatch })
+                 initial: r.initial || "", title: r.title, caption: "", right: r.detail, rewatch: r.rewatch,
+                 play: Model.isLoose(r.mediaId) ? root.logic.entryPlay(service.watching[i]) : null })
     }
     return out
   }
@@ -766,7 +887,12 @@ Item {
       out.push({ mediaId: r.mediaId, episode: null, rankText: "", cover: r.cover, title: r.title,
                  caption: r.detail, right: r.scoreText, rewatch: false })
     }
-    return out
+    // Under AniList's rows, the row that looks the words up as releases; AniList's state is said on it, since with it
+    // the list is never empty.
+    var rows = Model.searchRowsWithLoose(out, looseWords, searchLoading ? "loading" : out.length === 0 ? "empty" : "")
+    if (looseError !== "" && rows.length > 0 && rows[rows.length - 1].loose)
+      rows[rows.length - 1].caption = looseError
+    return rows
   }
 
   readonly property var listsRows: {
@@ -867,7 +993,11 @@ Item {
                           { view: view, requested: r.requested || 0, hit: r.hit || 0,
                             downloaded: r.downloaded || 0, failed: r.failed || 0,
                             ms: Math.round(Date.now() - root.coversT0) })
-      if (!r.downloaded) return
+      // A row of a show found by name still waiting for its pictures, which this warm (or the Service's) has now
+      // answered: read the list again once, even when this warm downloaded nothing itself.
+      var looseDue = view === "watching" && root.service && r.looseArt && r.looseArt.shows > 0
+                     && Model.looseArtDue(root.service.watching)
+      if (!r.downloaded && !looseDue) return
       // Something new landed on disk: re-read the same list command (a JSON-cache read plus one
       // process start) so the rows pick up their paths. The dumbest mechanism that works — no
       // file watcher, no marker file, no new IPC, and it reuses the code path `r` already uses.
@@ -933,6 +1063,7 @@ Item {
   }
 
   function setSel(index) {
+    if (index !== selIndex()) rowMenuOpen = false
     var n = rows.length
     var i = n > 0 ? Math.max(0, Math.min(index, n - 1)) : 0
     switch (view) {
@@ -957,6 +1088,7 @@ Item {
   // --------------------------------------------------------------------- actions
   function setView(name) {
     if (root.viewIds.indexOf(name) === -1 || name === root.view) return
+    root.rowMenuOpen = false
     root.view = name
     if (root.service) root.svc.logEvent(root.svc.newTrace("browse-view"), "browse.view", { view: name })
     root.ensureLoaded()
@@ -1072,6 +1204,8 @@ Item {
   function requestSearch() {
     searchSerial += 1
     var q = String(searchField.text).replace(/^\s+|\s+$/g, "")
+    looseWords = q
+    looseError = ""
     if (q === "") {
       searchList = []
       searchLoading = false
@@ -1116,19 +1250,56 @@ Item {
   // The overlay stays up while the CLI hunts for a release; `busy` drives the status line and
   // clearing it with no error is what closes us.
   function playRow(row) {
-    if (!service || !row || !row.mediaId || !row.episode) return
-    var trace = root.svc.play(row.mediaId, row.episode)
+    if (!service) return
+    // A show found by name plays its next file with the pack's hash, or nothing (`Logic.rowPlay`); any other row
+    // plays its `mediaId` and `episode` with no release, as before.
+    var p = root.logic.rowPlay(row)
+    if (!p) return
+    var trace = p.release ? root.svc.play(p.mediaId, p.episode, p.release) : root.svc.play(p.mediaId, p.episode)
     if (!trace) return
     playPending = true
     // Logged under the trace `service.play` minted, so `omarchy-anime trace last` shows the
     // click and the resolve stages as one timeline rather than two.
-    root.svc.logEvent(trace, "browse.play", { mediaId: row.mediaId, episode: row.episode,
-                                              rewatch: row.rewatch === true, view: root.view })
+    root.svc.logEvent(trace, "browse.play", { mediaId: p.mediaId, episode: p.episode,
+                                              rewatch: row.rewatch === true, view: root.view,
+                                              release: p.release || null })
+  }
+
+  // `e`, a right-click and the ⋯ menu's Episodes: a show found by name on Continue Watching opens its release list on
+  // the episodes of the pack played last (`Model.watchingEpisodes`; the cursor lands by `looseEpisodeStart`, the
+  // row's own rule); any other row opens its episode page.
+  property bool rowMenuOpen: false
+  function openRowEpisodes(row) {
+    root.rowMenuOpen = false
+    var step = Model.watchingEpisodes(root.view, row)
+    if (!step) {
+      if (row) root.openDetail(row.mediaId)
+      return
+    }
+    root.openPicker(step.mediaId, 1, false)
+    root.looseStep = step.release
+    if (root.service) root.svc.logEvent(root.svc.newTrace("picker"), "ui.loose.episodes",
+                                        { mediaId: step.mediaId, release: step.release, from: "watching" })
+  }
+
+  // `x` and the ⋯ menu's "Take off this list" (`Model.watchingTakeOff`): `loose --off`, then the list is read again.
+  function takeOffRow(row) {
+    root.rowMenuOpen = false
+    var off = Model.watchingTakeOff(root.view, row)
+    if (!off || !bin || looseOffProc.running) return
+    looseOffProc.mediaId = off.mediaId
+    if (root.service) root.svc.logEvent(root.svc.newTrace("loose-off"), "ui.loose.off", { mediaId: off.mediaId })
+    root.logic.cliOn(looseOffProc, [bin, "loose"], ["--off", String(off.mediaId)])
+    looseOffProc.running = true
   }
 
   function activate() {
     var row = currentRow()
     if (!row) return
+    if (row.loose) {
+      openLoose(row.words)
+      return
+    }
     // A row with nothing to play (an entry not out yet, or whose first episode has not aired) opens its episodes.
     if (root.view === "watching") {
       if (row.episode) playRow(row)
@@ -1221,7 +1392,7 @@ Item {
   readonly property int gridColumns: Model.gridColumns(grid.width, Style.space(180))
 
   function openDetail(mediaId) {
-    if (!mediaId) return
+    if (!(Number(mediaId) > 0) || Model.isLoose(mediaId)) return      // the Search tab's own row has no show page
     detailMediaId = Number(mediaId)
     detailMedia = null
     detailPayload = null
@@ -1477,7 +1648,7 @@ Item {
       // `watching` has a 5-minute cache in the CLI; --refresh rewrites it, then the service
       // re-reads it so both the overlay and the popout see the same list.
       if (!refreshProc.running) {
-        refreshProc.command = [bin, "watching", "--refresh"]
+        refreshProc.command = [bin, "watching", "--refresh", "--loose"]
         refreshProc.running = true
       }
       break
@@ -1639,6 +1810,34 @@ Item {
       root.searchQueued = false
       root.searchExpectedStop = false
       root.startSearch(String(searchField.text).replace(/^\s+|\s+$/g, ""))
+    }
+  }
+
+  Helper {
+    id: looseOffProc
+    name: "loose-off"
+    sink: root.helperSink
+    property int mediaId: 0
+    // Taken off (or not): the list is read again either way, so the row shows what the record now says.
+    onExited: function (code) { if (root.service) root.svc.refreshWatching() }
+  }
+
+  Helper {
+    id: looseProc
+    name: "loose"
+    sink: root.helperSink
+    property string trace: ""
+    // What the answer does is the model's (`looseAnswer`): it opens nothing for words the viewer has left.
+    onStreamFinished: {
+      var a = Model.looseAnswer(this.text, root.looseState())
+      if (root.service)
+        root.svc.logEvent(looseProc.trace || root.svc.newTrace("loose"), "ui.loose.answer",
+                          { open: a.open || null, error: a.error || null, ignore: a.ignore || null })
+      if (a.error) root.looseError = a.error
+      else if (a.open) root.openPicker(a.open, 1, false)
+    }
+    onFailed: function (why) {
+      if (!Model.looseStale(root.looseState())) root.looseError = why && why.line ? String(why.line) : ""
     }
   }
 
@@ -1830,7 +2029,8 @@ Item {
             switch (event.key) {
             case Qt.Key_Escape:
             case Qt.Key_Backspace:
-              root.closePicker()
+              if (root.looseStepShown) root.looseBack()
+              else root.closePicker()
               event.accepted = true
               return
             case Qt.Key_Down:
@@ -1869,7 +2069,7 @@ Item {
               event.accepted = true
               return
             case Qt.Key_X:
-              root.forgetPin()
+              if (!root.pickerLoose) root.forgetPin()         // a loose show has no pin
               event.accepted = true
               return
             case Qt.Key_Slash:
@@ -1965,13 +2165,20 @@ Item {
 
           switch (event.key) {
           case Qt.Key_Escape:
-            root.dismiss()
+            if (root.rowMenuOpen) root.rowMenuOpen = false            // the row's ⋯ menu first
+            else root.dismiss()
             event.accepted = true
             return
           case Qt.Key_E:
             var row = root.currentRow()
-            if (row) root.openDetail(row.mediaId)
+            if (row) root.openRowEpisodes(row)
             event.accepted = true
+            return
+          case Qt.Key_X:
+            if (Model.watchingTakeOff(root.view, root.currentRow())) {
+              root.takeOffRow(root.currentRow())
+              event.accepted = true
+            }
             return
           case Qt.Key_Tab:
           case Qt.Key_Backtab:
@@ -2044,6 +2251,14 @@ Item {
           case Qt.Key_P:
             if (root.service && root.service.lastErrorPicker && root.service.playMediaId > 0) {
               root.openPicker(root.service.playMediaId, root.service.playEpisode, false)
+              event.accepted = true
+              return
+            }
+            // A show found by name has no episode page, whose `p` is how any other show reaches its releases: here
+            // `p` on its Continue Watching row opens its release list (`Model.watchingPicker`).
+            var pick = Model.watchingPicker(root.view, root.currentRow())
+            if (pick) {
+              root.openPicker(pick.mediaId, pick.episode, false)
               event.accepted = true
             }
             return
@@ -2334,6 +2549,7 @@ Item {
               return root.service.busy + (root.service.playRefusal ? "\n" + root.service.playRefusal : "")
             // The refusal is the picker's own summary line; down here, the keys (the ask's while it asks).
             if (root.pickerOpen && root.pickerConfirm) return Model.PICKER_ASK_KEYS
+            if (root.pickerOpen && root.pickerLoose) return Model.looseKeys(root.pickerData, root.looseStepShown)
             if (root.pickerOpen) return Model.pickerKeys(root.pickerData)
             if (root.service.lastError !== "")
               return root.svc.errorHeadline() + "\n" + root.svc.errorDetail()
@@ -2346,8 +2562,7 @@ Item {
             if (root.service.notice !== "") return root.service.notice
             if (root.detailOpen)
               return "Enter plays the selected episode · hjkl moves · p chooses a release · w sets it as watching · Escape goes back"
-            if (root.view === "watching")
-              return "Enter plays · e opens the episodes · Tab switches view · j/k moves · / searches · r refreshes · Escape closes"
+            if (root.view === "watching") return Model.watchingKeys(root.currentRow())
             if (root.view === "top")
               return "Enter opens the episodes · c shows completed · Tab switches view · j/k moves · / searches · Escape closes"
             if (root.view === "lists")
@@ -2355,6 +2570,9 @@ Item {
                                  (root.listStatus === "COMPLETED" || root.listStatus === "DROPPED"
                                   ? "opens the episodes" : "resumes"))
                      + " · [ ] switch list · e opens the episodes · Tab switches view · j/k moves · Escape closes"
+            if (root.view === "search" && root.currentRow() && root.currentRow().loose)
+              return "Enter looks these words up as releases · Tab switches view · j/k moves · / searches"
+                     + " · Escape closes"
             return "Enter opens the episodes · Tab switches view · j/k moves · / searches · r refreshes · Escape closes"
           }
         }
@@ -2383,7 +2601,11 @@ Item {
 
               Text {
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Choose a release"
+                text: root.pickerLoose ? (root.pickerData && root.pickerData.show_title ? root.pickerData.show_title
+                                                                                            : root.looseAsked)
+                                       : "Choose a release"
+                elide: Text.ElideRight
+                width: Math.min(implicitWidth, pickerHead.width * 0.5)
                 textFormat: Text.PlainText
                 color: root.foreground
                 font.family: root.fontFamily
@@ -2392,7 +2614,8 @@ Item {
 
               Text {
                 anchors.verticalCenter: parent.verticalCenter
-                text: "episode " + root.pickerEpisode
+                text: (root.pickerLoose ? (root.looseStepShown ? "choose an episode" : "releases by name")
+                                        : "episode " + root.pickerEpisode)
                       + (root.pickerData && root.pickerData.from_cache
                          ? " · searched " + Math.max(1, Math.round(Number(root.pickerData.age_s) / 60)) + " min ago"
                          : "")
@@ -2448,13 +2671,20 @@ Item {
 
           Text {
             width: parent.width
-            text: Model.pickerLine(!!root.service && root.service.pickerLoading,
-                                   root.service ? root.service.pickerError : "", root.pickerData)
+            text: root.pickerLoose
+                  ? (root.looseSay !== "" ? root.looseSay
+                     : Model.looseLine(!!root.service && root.service.pickerLoading,
+                                       root.service ? root.service.pickerError : "", root.pickerData,
+                                       root.looseStepShown ? root.looseStep : ""))
+                  : Model.pickerLine(!!root.service && root.service.pickerLoading,
+                                     root.service ? root.service.pickerError : "", root.pickerData)
+            visible: text !== ""
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             maximumLineCount: 2
             elide: Text.ElideRight
-            color: root.pickerData && root.pickerData.refusal ? Commons.Color.accent : root.dim
+            color: (root.pickerData && root.pickerData.refusal) || (root.pickerLoose && root.looseSay !== "")
+                   ? Commons.Color.accent : root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
           }
@@ -2463,7 +2693,9 @@ Item {
           Text {
             width: parent.width
             visible: text !== ""
-            text: root.pickerData ? Model.pickerNoneOwn(root.pickerData) : ""
+            // A loose show's list found nothing: the CLI's two lines, what was searched and what is not yet.
+            text: !root.pickerData ? "" : root.pickerLoose ? Model.looseEmpty(root.pickerData)
+                                                           : Model.pickerNoneOwn(root.pickerData)
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: root.foreground
@@ -2726,7 +2958,7 @@ Item {
                 // convention the bar icon already uses (`Panel.qml:84-104`).
                 onClicked: function (event) {
                   root.setSel(rowItem.index)
-                  if (event.button === Qt.RightButton) root.openDetail(rowItem.modelData.mediaId)
+                  if (event.button === Qt.RightButton) root.openRowEpisodes(rowItem.modelData)
                   else root.activate()
                 }
               }
@@ -2758,6 +2990,16 @@ Item {
                   radius: Style.space(3)
                   color: Util.alpha(root.foreground, 0.08)
                   clip: true
+
+                  Text {
+                    anchors.centerIn: parent
+                    visible: text !== ""
+                    text: rowItem.modelData.initial || ""    // a show found by name with no picture
+                    textFormat: Text.PlainText
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.subtitle
+                  }
 
                   Image {
                     anchors.fill: parent
@@ -2827,14 +3069,57 @@ Item {
                 anchors.rightMargin: Style.space(4)
                 visible: rowItem.current && !!rowItem.modelData.mediaId
                 text: "⋯"
-                tooltipText: "Episodes (e)"
+                // A show found by name has two things here (its episodes, taking it off the list): a small menu.
+                tooltipText: Model.watchingTakeOff(root.view, rowItem.modelData) ? "More" : "Episodes (e)"
                 foreground: root.foreground
                 accent: Commons.Color.accent
                 fontFamily: root.fontFamily
                 fontSize: Style.font.bodySmall
                 horizontalPadding: Style.space(8)
                 onHovered: function (on) { if (on) root.setSel(rowItem.index) }
-                onClicked: root.openDetail(rowItem.modelData.mediaId)
+                onClicked: {
+                  if (Model.watchingTakeOff(root.view, rowItem.modelData)) root.rowMenuOpen = !root.rowMenuOpen
+                  else root.openDetail(rowItem.modelData.mediaId)
+                }
+              }
+
+              // The ⋯ menu of a show found by name: its episodes, and taking it off Continue Watching.
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.right: rowMenu.left
+                anchors.rightMargin: Style.space(4)
+                visible: root.rowMenuOpen && rowItem.current && !!Model.watchingTakeOff(root.view, rowItem.modelData)
+                width: rowMenuItems.implicitWidth + Style.space(8)
+                height: rowMenuItems.implicitHeight + Style.space(4)
+                radius: Style.cornerRadius
+                color: root.background
+                border.color: Util.alpha(root.foreground, 0.2)
+
+                Row {
+                  id: rowMenuItems
+                  anchors.centerIn: parent
+                  spacing: Style.space(4)
+                  Button {
+                    text: "Episodes"
+                    tooltipText: "Its release list, on the episodes of the release you played last (e)"
+                    foreground: root.foreground
+                    accent: Commons.Color.accent
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.bodySmall
+                    horizontalPadding: Style.space(8)
+                    onClicked: root.openRowEpisodes(rowItem.modelData)
+                  }
+                  Button {
+                    text: "Take off this list"
+                    tooltipText: "Until you play it again; what you watched is kept (x)"
+                    foreground: root.foreground
+                    accent: Commons.Color.accent
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.bodySmall
+                    horizontalPadding: Style.space(8)
+                    onClicked: root.takeOffRow(rowItem.modelData)
+                  }
+                }
               }
             }
           }
@@ -4436,6 +4721,25 @@ Item {
                     }
                   }
                 }
+              }
+
+              Item { width: 1; height: Style.spacing.md }
+
+              // TVmaze's credit for the pictures of shows found by name, always here and on no screen that draws one.
+              // Its licence (CC BY-SA) is met "by linking back to TVmaze", so the line opens its site the way the
+              // sign-ins open theirs: `xdg-open` with a fixed https address, never one from an answer.
+              Button {
+                id: tvmazeCredit
+                focusable: true
+                leftAlign: true
+                horizontalPadding: 0
+                text: Model.TVMAZE_CREDIT
+                tooltipText: Model.TVMAZE_URL
+                foreground: root.dim
+                accent: Commons.Color.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: Quickshell.execDetached(["xdg-open", Model.TVMAZE_URL])
               }
 
               Item { width: 1; height: Style.spacing.md }

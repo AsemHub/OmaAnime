@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import time
 
-from .core import CACHE_DIR, Log, cached_json, write_cache
+from .core import CACHE_DIR, Log, cached_json, is_loose, write_cache
 from .score import (FILE_NUMBER_NOT_EPISODE, FILE_SEASON_RELATIVE, identity_tokens, pack_ranges, parse_title,
                     pick_episode_file, skipped_summary)
 
@@ -108,7 +108,14 @@ def covers(pack: dict | None, episode, alt: list | None = None, entry: dict | No
 def record_pick(log: Log, anilist_id, episode, cand: dict, files: list[str] | None = None) -> dict:
     """Every pick that plays pins its group and, for a pack, the pack. `files` is the list a
     provider learned while starting it, when it reports one: without a file list a rangeless title
-    could never cover an episode."""
+    could never cover an episode.
+
+    A loose show (`core.is_loose`) is never pinned: its record (`loose.py`) keeps the pack played, and a pin of it would
+    be read by no play. `{}` and one SKIP line."""
+    if is_loose(anilist_id):
+        log.info("pin.write", "pick", result="SKIP", anilist=int(anilist_id), episode=int(episode),
+                 reason="a show found by the viewer's own words has no pin; its record keeps the pack played")
+        return {}
     parsed = cand.get("parsed") or parse_title(cand.get("title", ""))
     pack = None
     data = _load()

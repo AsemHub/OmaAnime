@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.asemhub.omaanime",
   "name": "Anime",
-  "version": "1.0.9",
+  "version": "1.1.0",
   "author": "AsemHub",
   "license": "MIT",
   "description": "Watch your AniList anime through TorBox with preferred-language subtitles: one click to play, one click to hide, progress written back to AniList.",
@@ -39,6 +39,7 @@
       "showCompletedInTop": false,
       "allowBatches": true,
       "sideloadSubtitles": true,
+      "tvmazePictures": false,
       "subtitleSyncMaxOffset": 60
     },
     "schema": [
@@ -273,6 +274,13 @@
         "step": 10,
         "defaultValue": 60,
         "description": "How far a borrowed subtitle file may be shifted to match this release. 0 loads it unshifted."
+      },
+      {
+        "key": "tvmazePictures",
+        "type": "boolean",
+        "label": "Pictures from TVmaze",
+        "defaultValue": false,
+        "description": "For a show you found by its name: its poster comes from TVmaze, which is sent the show's IMDb number and your IP address. Off sends TVmaze nothing, and the show has no picture."
       },
       {
         "key": "providers",

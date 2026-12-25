@@ -211,6 +211,17 @@ Range: `0` to `120`
 How far, in seconds, a borrowed subtitle file may be shifted to match the release being played. `0`
 loads it unshifted.
 
+## Shows found by name
+
+### `tvmazePictures`
+
+Default: `false`
+
+The poster, and the loading screen's background, of a show you found by its name (one AniList does not list). They come
+from TVmaze, which is sent the show's IMDb number and your IP address. Off sends TVmaze nothing: such a show has the
+first letter of its name in the picture's place, and a picture fetched before is not shown. AniList's shows are not
+affected.
+
 ## The bar and the Browse overlay
 
 ### `showTitleInBar`

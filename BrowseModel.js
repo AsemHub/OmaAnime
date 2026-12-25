@@ -87,6 +87,17 @@ function airsIn(airingAt, nowMs) {
 // One row of `service.watching`. `episode` is what Enter plays: the next episode when it has
 // aired, otherwise the last watched one (a rewatch), matching Service.playNext().
 function rowText(entry, nowMs) {
+  // A show found by the viewer's own words (the engine's `loose_watching_row`): its words, the poster of the pack's
+  // verified show when the CLI has it on disk (`coverPath`, as a listed show's media carries it; else the row's
+  // placeholder), its next file of the pack played last. What Enter plays is `ServiceLogic.entryPlay`'s.
+  if (entry && entry.loose === true) {
+    var looseNext = entry.next && typeof entry.next === "object" ? entry.next : {}
+    var ok = isLoose(entry.id) && Number(looseNext.episode) > 0
+    return { mediaId: ok ? Number(entry.id) : null, title: String(entry.title || ""), cover: coverOf(entry),
+             initial: looseInitial(entry.title, coverOf(entry)),
+             detail: ok ? looseEpisodeText("Ep ", entry) : "", episode: ok ? Number(looseNext.episode) : null,
+             rewatch: false, media: null }
+  }
   var media = entry && entry.media ? entry.media : null
   var next = entry && entry.next ? entry.next : {}
   var progress = Number(entry && entry.progress) || 0
@@ -1045,6 +1056,334 @@ function pickerStep(items, index, delta) {
   return last
 }
 
+// ------------------------------------------------------------- a show found by the viewer's own words
+// A show no list holds has a loose id (`core.LOOSE_BASE <= id < core.LOOSE_END`; a node test holds the numbers equal):
+// the Search tab's last row opens its release picker, whose rows and episodes come from `releases` for that id
+// (`cli.releases_loose`: `status`, `playable`, `playable_why`, `episodes`, `loose.last`). Nothing here asks AniList.
+var LOOSE_BASE = 2000000000
+var LOOSE_END = 2147483648
+
+// What `p` opens on a list row, `{mediaId, episode}`, or null: on Continue Watching, the release list of a show found
+// by name (it has no episode page, whose `p` is any other show's way to its releases). Any other row: nothing, as
+// before.
+function watchingPicker(view, row) {
+  if (view !== "watching" || !row || !isLoose(row.mediaId)) return null
+  return { mediaId: Number(row.mediaId), episode: Number(row.episode) > 0 ? Number(row.episode) : 1 }
+}
+
+// What `e`, a right-click and the `⋯` menu's Episodes open on a list row: for a show found by name on Continue
+// Watching, its release list in the episode step of the pack played last (`{mediaId, release}`, the release from the
+// row's own play), as any other show's `e` opens its episodes; null for any other row (its episode page).
+function watchingEpisodes(view, row) {
+  if (view !== "watching" || !row || !isLoose(row.mediaId)) return null
+  var p = row.play
+  if (!p || Number(p.mediaId) !== Number(row.mediaId) || !/^[0-9a-f]{40}$/.test(String(p.release || ""))) return null
+  return { mediaId: Number(row.mediaId), release: String(p.release) }
+}
+
+// What `x` and the `⋯` menu's "Take off this list" take off: a show found by name on Continue Watching
+// (`{mediaId}`: `loose --off`, until it is played again); null for any other row (AniList's list is changed there).
+function watchingTakeOff(view, row) {
+  if (view !== "watching" || !row || !isLoose(row.mediaId)) return null
+  return { mediaId: Number(row.mediaId) }
+}
+
+// Continue Watching's key line for the selected row. A show found by name: its episodes (`e`) are its release list's
+// episode step, `p` its release list, `x` takes it off the list.
+function watchingKeys(row) {
+  var enter = row && isLoose(row.mediaId)
+    ? "Enter plays from the release you played last · e lists its episodes · p chooses a release · x takes it off this"
+      + " list"
+    : "Enter plays · e opens the episodes"
+  return enter + " · Tab switches view · j/k moves · / searches · r refreshes · Escape closes"
+}
+
+// "Ep 2 of 9" (Browse) or "Episode 2 of 9" (the popout) for a Continue Watching row of a show found by name.
+function looseEpisodeText(word, entry) {
+  var n = entry && entry.next ? Number(entry.next.episode) : 0
+  var total = Number(entry && entry.episodes) || 0
+  return n > 0 ? word + n + " of " + (total > 0 ? total : "?") : ""
+}
+
+// What a show found by name has in its picture's place when it has none (its pictures are off by default): its title's
+// first letter, so the box reads as the show's and not as a picture that failed to load. "" when there is a picture,
+// so no letter shows while it loads.
+function looseInitial(title, cover) {
+  var t = String(title || "").trim()
+  return cover || t === "" ? "" : String.fromCodePoint(t.codePointAt(0)).toUpperCase()
+}
+
+// TVmaze's credit for the pictures of shows found by name, shown at Settings' foot (the engine's `tvmaze.CREDIT`,
+// word for word), and the fixed address it opens (the engine's `tvmaze.SITE`).
+var TVMAZE_CREDIT = "Pictures of shows found by name: TVmaze (tvmaze.com), CC BY-SA"
+var TVMAZE_URL = "https://www.tvmaze.com"
+
+// Whether a row of a show found by name still waits for its pictures (`artPending`): Browse reads Continue Watching
+// again once after a warm that answered for such shows.
+function looseArtDue(list) {
+  if (!isList(list)) return false
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    if (e && e.loose === true && e.artPending === true && isLoose(e.id)) return true
+  }
+  return false
+}
+
+function isLoose(id) {
+  var n = Number(id)
+  return isFinite(n) && Math.floor(n) === n && n >= LOOSE_BASE && n < LOOSE_END
+}
+
+var LOOSE_ROW_CAPTION = "Looks for releases by this name on your anime indexers · the show need not be on AniList"
+
+// The Search tab's own row under AniList's results, for the words the last search asked (after the debounce): null when
+// there are none. `state` is AniList's side ("loading", "empty" or ""), said on the row's right, since the row keeps
+// the list from ever being empty.
+function looseSearchRow(words, state) {
+  var w = String(words || "").replace(/\s+/g, " ").trim()
+  if (w === "") return null
+  return { loose: true, words: w, mediaId: 0, episode: null, rankText: "", cover: "",
+           title: "Search releases for “" + w + "”", caption: LOOSE_ROW_CAPTION,
+           right: state === "loading" ? "Searching AniList…" : state === "empty" ? "Nothing on AniList" : "",
+           rewatch: false }
+}
+
+// AniList's rows, then the row (it is the only one, and so the selected one, when AniList found nothing).
+function searchRowsWithLoose(rows, words, state) {
+  var out = isList(rows) ? listCopy(rows) : []
+  var row = looseSearchRow(words, state)
+  if (row) out.push(row)
+  return out
+}
+
+function _looseRows(data) {
+  var out = []
+  var lists = [data && isList(data.releases) ? data.releases : [], data && isList(data.rejected) ? data.rejected : []]
+  for (var l = 0; l < lists.length; l++)
+    for (var i = 0; i < lists[l].length; i++) if (lists[l][i]) out.push(lists[l][i])
+  return out
+}
+
+function _looseFind(data, hash) {
+  var rows = _looseRows(data)
+  for (var i = 0; i < rows.length; i++) if (String(rows[i].info_hash || "") === String(hash || "")) return rows[i]
+  return null
+}
+
+// One file of the release (a single episode), as against a pack whose files are its episodes.
+function _looseSingle(r) {
+  if (isList(r.episodes)) return r.episodes.length === 1
+  return !r.pack && !(Number(r.num_files) > 1)
+}
+
+function _looseLine(r) {
+  var parts = [r.group ? String(r.group) : "no group"]
+  if (r.resolution) parts.push(r.resolution + "p")
+  var size = sizeText(r.total_size)
+  if (size) parts.push(size)
+  var s = Number(r.seeders) || 0
+  parts.push(r.seeders === null || r.seeders === undefined ? "sharing unknown" : s + (s === 1 ? " seeder" : " seeders"))
+  if (r.languages_known === true) {
+    var langs = _uniqueLangs(r.verified_langs)
+    var more = langs.length > 3 ? " +" + (langs.length - 3) : ""
+    if (langs.length > 0) parts.push("subs " + langs.slice(0, 3).join(" ") + more)
+  }
+  if (isList(r.episodes) && r.episodes.length > 1) parts.push(r.episodes.length + " episodes")
+  else if (!_looseSingle(r) && r.playable === true) parts.push("its episodes are known once TorBox has it")
+  return parts.join(" · ")
+}
+
+function _looseLast(data) {
+  var last = data && data.loose && data.loose.last ? data.loose.last : null
+  return last && last.hash && Number(last.n) > 0 ? { hash: String(last.hash), n: Number(last.n) } : null
+}
+
+function _looseRow(r, failed, last) {
+  var f = failed && failed[r.info_hash]
+  var mine = !!last && last.hash === String(r.info_hash || "")
+  return { kind: "row", hash: String(r.info_hash || ""), title: String(r.title || ""), line: _looseLine(r),
+           note: f ? "failed: " + String(f.error || f.stage || "")
+                 : mine ? "played last · episode " + last.n : r.playable ? "" : String(r.playable_why || ""),
+           last: mine,
+           dim: r.playable !== true, failed: !!f, pinned: false, reason: "", why: String(r.playable_why || ""),
+           show: "", playable: r.playable === true, status: String(r.status || "") }
+}
+
+// The release step: TorBox's ready releases first, then those TorBox must fetch first (the wait a play of an uncached
+// release has), then those that cannot play, each with why. One header per group; the rows keep the CLI's order.
+function loosePickerItems(data) {
+  if (!data || typeof data !== "object") return []
+  var failed = data.failed || {}
+  var last = _looseLast(data)
+  var groups = [["Ready to play now", []], ["TorBox fetches these first", []], ["Cannot play", []]]
+  var rows = _looseRows(data)
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i]
+    var g = r.playable !== true ? 2 : r.status === "cached" ? 0 : 1
+    groups[g][1].push(_looseRow(r, failed, last))
+  }
+  var items = []
+  for (var k = 0; k < groups.length; k++) {
+    if (groups[k][1].length === 0) continue
+    items.push({ kind: "header", text: groups[k][0] + " · " + groups[k][1].length })
+    for (var m = 0; m < groups[k][1].length; m++) items.push(groups[k][1][m])
+  }
+  return items
+}
+
+// Where the cursor starts on a loose list: on the release played last (the viewer comes back to the show they were
+// watching), else on the first row.
+function looseReleaseStart(items) {
+  if (!isList(items)) return -1
+  for (var i = 0; i < items.length; i++) if (items[i].kind === "row" && items[i].last) return i
+  return pickerFirst(items)
+}
+
+// What Enter on row `index` of a loose list sends, whichever step is shown: `{play: {mediaId, n, hash}}` (the words
+// the play gets: the id, file n of the pack, its hash), `{episodes: hash}`, `{say: text}`, or null. The QML only acts
+// on it (`Browse.loosePick`). `n` is the episode row's own (`looseEpisodeItems`), never the cursor's place.
+function loosePlayWords(items, index, data, mediaId, episodesShown) {
+  var item = isList(items) ? items[index] : null
+  if (!item || item.kind !== "row" || !item.hash || !isLoose(mediaId)) return null
+  if (episodesShown)
+    return Number(item.n) > 0 ? { play: { mediaId: Number(mediaId), n: Number(item.n), hash: item.hash } } : null
+  var d = looseDecide(items, index, data)
+  if (!d || !d.play) return d
+  return { play: { mediaId: Number(mediaId), n: Number(d.n), hash: d.play } }
+}
+
+// What the Search row's `loose` answer does (`text`, its stdout): `{open: id}` opens the picker on the words' id,
+// `{error: text}` says why on the row, `{ignore: why}` drops it. An answer for words the viewer has left, one that
+// lands after the overlay closed or the view changed, or while a play is starting, opens nothing.
+// `state`: {asked, words, opened, view, playing}.
+function looseStale(state) {
+  var st = state || {}
+  if (!st.opened) return "the overlay closed"
+  if (st.view !== "search") return "the view changed"
+  if (String(st.asked || "") !== String(st.words || "")) return "the words changed"
+  if (st.playing) return "a play is starting"
+  return ""
+}
+
+function looseAnswer(text, state) {
+  var r = null
+  try { r = JSON.parse(String(text || "")) } catch (e) { r = null }
+  var stale = looseStale(state)
+  if (stale) return { ignore: stale }
+  if (!r || r.ok !== true || !isLoose(r.id))
+    return { error: r && r.error ? String(r.error) : "The search could not be kept on this computer." }
+  return { open: Number(r.id) }
+}
+
+// What Enter on release row `index` does: `{episodes: hash}` opens its episode step (a pack, its files listed or not
+// known yet), `{play: hash, n: 1}` plays a single-file release, `{say: text}` says why it cannot play and plays nothing
+// (a play would open the player first). null for a header or nothing.
+function looseDecide(items, index, data) {
+  var item = isList(items) ? items[index] : null
+  if (!item || item.kind !== "row" || !item.hash) return null
+  if (!item.playable) return { say: "This release cannot play: " + (item.why || "nobody is sharing it") + "." }
+  var r = _looseFind(data, item.hash)
+  if (!r) return null
+  if (_looseSingle(r)) return { play: item.hash, n: 1 }
+  return { episodes: item.hash }
+}
+
+function _clock(seconds) {
+  var s = Math.max(0, Math.floor(Number(seconds) || 0))
+  var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60
+  return (h > 0 ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (r < 10 ? "0" : "") + r
+}
+
+// The episode step for release `hash`: its files, each as "Episode n · size · marks" (played last, watched, where a
+// play stopped) over its file name. A pack whose files are not known yet is one row that plays its first episode.
+// [] when the list no longer holds the release (the caller goes back to the releases).
+function looseEpisodeItems(data, hash) {
+  var r = _looseFind(data, hash)
+  if (!r) return []
+  var last = data && data.loose && data.loose.last ? data.loose.last : null
+  var lastN = last && String(last.hash) === String(hash) ? Number(last.n) : 0
+  if (!isList(r.episodes) || r.episodes.length === 0)
+    return [{ kind: "row", hash: String(hash), n: 1, title: "Episode 1", dim: false, failed: false, pinned: false,
+              line: "Its episode list is known once TorBox has this release · Enter plays the first episode",
+              note: "", watched: false, last: false }]
+  var items = []
+  for (var i = 0; i < r.episodes.length; i++) {
+    var e = r.episodes[i]
+    var marks = []
+    var size = sizeText(e.size)
+    if (size) marks.push(size)
+    if (Number(e.n) === lastN) marks.push("played last")
+    if (e.watched === true) marks.push("watched")
+    else if (Number(e.position) > 0) marks.push("stopped at " + _clock(e.position))
+    items.push({ kind: "row", hash: String(hash), n: Number(e.n), title: String(e.name || ""),
+                 line: ["Episode " + e.n].concat(marks).join(" · "), note: "", dim: e.watched === true,
+                 failed: false,
+                 pinned: false,
+                 watched: e.watched === true, last: Number(e.n) === lastN })
+  }
+  return items
+}
+
+// The episode a loose show is on in one pack, by the engine's rule (`cli.loose_next_episode`, which the Continue
+// Watching row and the player menu's ▶ read; `fixtures/loose_next_cases.json` holds the two equal): the episode played
+// last from this pack (`lastN`) when it is past the highest watched one and not watched (it resumes), else the one
+// after the highest watched; 0 when every file up to the last is watched. `episodes`: `[{n, watched}]`.
+function looseNextEpisode(episodes, lastN) {
+  if (!isList(episodes)) return 0
+  var progress = 0
+  var watched = {}
+  for (var i = 0; i < episodes.length; i++) {
+    var n = Number(episodes[i] && episodes[i].n)
+    if (episodes[i] && episodes[i].watched === true) {
+      watched[n] = true
+      if (n > progress) progress = n
+    }
+  }
+  var last = Number(lastN) || 0
+  if (last > progress && last <= episodes.length && !watched[last]) return last
+  return progress < episodes.length ? progress + 1 : 0
+}
+
+// The episode selected when the step opens: `looseNextEpisode`'s; with every file watched, the one played last, else
+// the first.
+function looseEpisodeStart(items) {
+  if (!isList(items) || items.length === 0) return 0
+  var at = -1
+  for (var i = 0; i < items.length; i++) if (items[i].last) at = i
+  var n = looseNextEpisode(items, at >= 0 ? items[at].n : 0)
+  for (var j = 0; j < items.length; j++) if (Number(items[j].n) === n) return j
+  return at >= 0 ? at : 0
+}
+
+// The sheet's line for a loose list: searching, the failure, or what the list is (by name, so other shows may be in
+// it; a release's languages read when it plays). The step's own words while episodes are listed.
+function looseLine(loading, error, data, hash) {
+  if (loading) return "Searching your anime indexers…"
+  if (error) return "No list: " + error
+  if (!data) return PICKER_NO_LIST
+  if (hash) {
+    var r = _looseFind(data, hash)
+    return r ? String(r.title || "") : ""
+  }
+  var n = _looseRows(data).length
+  if (n === 0) return ""
+  return "Releases named “" + String(data.query || data.show_title || "") + "” on your anime indexers · "
+         + "found by name, so other shows may be among them · a release's languages are read when it plays"
+}
+
+// The body when nothing was found: the CLI's two lines (`empty`), "" otherwise.
+function looseEmpty(data) {
+  if (!data || !data.empty) return ""
+  return [String(data.empty.headline || ""), String(data.empty.hint || "")].filter(function (t) { return t !== "" })
+    .join("\n")
+}
+
+function looseKeys(data, episodes) {
+  if (episodes) return "Enter plays this episode · j/k moves · Escape goes back to the releases"
+  return "Enter chooses this release · j/k moves" + (pickerOffersWords(data) ? " · / searches other words" : "")
+         + " · r searches again · Escape goes back"
+}
+
 // ------------------------------------------------------------- the waiting play's choices
 // A play waiting for TorBox to download the original-audio release (TorBox had only a dub cached), or one that
 // stopped waiting and holds the choices, carries `choice` in its play-status entry: a sentence and three actions,
@@ -1504,6 +1843,13 @@ var LOGIC_FUNCTIONS = {
     return { state: "loading", text: "Loading " + String((o && o.what) || "your list") + "…" }
   },
   torznabListUsable: false,        // "not usable", so no offer is shown
+  // A Continue Watching row of a show found by name plays nothing until the restart (an older copy cannot carry its
+  // release, and a play without one would play the pack chosen last); every other row plays as it always did.
+  entryPlay: null,
+  rowPlay: function (row) {
+    if (!row || !row.mediaId || !row.episode || isLoose(row.mediaId)) return null
+    return { mediaId: row.mediaId, episode: row.episode, release: "" }
+  },
   // The real two (`docs/privacy.md`), so a launch from Browse keeps the show off the command line however old the
   // running ServiceLogic.js is: the words in `OMAANIME_ARGS`, which the CLI on disk reads.
   cliOn: function (proc, head, words) {
