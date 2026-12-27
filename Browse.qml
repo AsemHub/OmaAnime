@@ -330,8 +330,12 @@ Item {
   // One line per provider (`Model.accountLine`). It carries a state, a plan and at most the last four
   // characters of the token — never the token.
   function accountLine(provider) {
-    return Model.accountLine(provider, root.account(provider))
+    return Model.accountLine(provider, root.account(provider), root.accountsReading)
   }
+
+  // `accounts` is being read: a row it has not answered yet says so, and its Sign in waits for the answer (TorBox's
+  // starts a sign-in at once, also for an account that is connected).
+  readonly property bool accountsReading: !!root.service && root.service.accountsLoading === true
 
   function accountColour(provider) {
     var a = root.account(provider)
@@ -3756,6 +3760,7 @@ Item {
                   readonly property var state: root.account(provider)
                   // `present` is absent until `accounts` has answered, and `visible` is a bool.
                   readonly property bool connected: acctRow.state.present === true
+                  readonly property bool checking: root.accountsReading && !Model.accountKnown(acctRow.state)
                   width: settingsColumn.width
                   spacing: Style.space(4)
 
@@ -3803,6 +3808,8 @@ Item {
                         visible: (!acctRow.connected || root.signingIn === acctRow.provider)
                                  && !(acctRow.provider === "torbox" && root.signingIn === "torbox"
                                       && !root.logic.deviceCancellable(root.torboxDevice))
+                        enabled: !acctRow.checking || root.signingIn === acctRow.provider
+                        opacity: enabled ? 1 : 0.35
                         text: root.signingIn === acctRow.provider ? "Cancel" : "Sign in"
                         bordered: true
                         foreground: root.foreground

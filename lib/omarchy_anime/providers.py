@@ -1661,9 +1661,13 @@ def range_check(http: Http, log: Log, url: str) -> dict:
     is followed: only to https on a public host (`core.public_https_refusal`, through the guarded opener),
     and `url` in the answer is the address it ended at, which the probe and the player are given instead of the link;
     ffprobe and mpv follow no redirect themselves (`option max_redirects 0`, `player.load_file`). A refused redirect
-    is never sent: the answer is unreachable and its `refused` says why (`to`: the target's origin only)."""
+    is never sent: the answer is unreachable and its `refused` says why (`to`: the target's origin only). So does a
+    host, the link's or a redirect's, that resolves to no public address (`reason` "not_public_address"): nothing is
+    connected to."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Range": "bytes=0-1"})
-    req.oma_public = True               # `core._redirect_refusal`: a redirect only to https on a public host
+    # Redirects only to https on a public host (`core._redirect_refusal`), connections only to a public address
+    # (`core._connect_public`).
+    req.oma_public = True
     t0 = time.monotonic()
     try:
         with core.guarded_urlopen()(req, timeout=http.timeout) as resp:
@@ -1679,6 +1683,12 @@ def range_check(http: Http, log: Log, url: str) -> dict:
                          "https on a public host; nothing was sent there and the next release is tried")
         return {"seekable": False, "reachable": False, "status": exc.code, "content_range": None, "accept_ranges": None,
                 "error": why, "refused": {"to": exc.to, "why": why, "reason": exc.reason}}
+    except core.NotPublic as exc:
+        why = str(exc)
+        log.warn("rd.rangeCheck", "address", result="FAIL", ms=(time.monotonic() - t0) * 1000,
+                 host=urllib.parse.urlparse(url).netloc, reason=exc.reason, error=why, suggest=core.NOT_PUBLIC_SUGGEST)
+        return {"seekable": False, "reachable": False, "status": None, "content_range": None, "accept_ranges": None,
+                "error": why, "refused": {"to": None, "why": why, "reason": "not_public_address"}}
     except urllib.error.HTTPError as exc:
         status, final = exc.code, exc.url
         cr, ar = exc.headers.get("Content-Range"), exc.headers.get("Accept-Ranges")

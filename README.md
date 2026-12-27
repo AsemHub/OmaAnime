@@ -55,6 +55,16 @@ mkdir -p ~/.local/bin && ln -sf ~/.config/omarchy/plugins/io.github.asemhub.omaa
 Then click the Anime icon in the bar, open **Settings**, and connect **AniList**, **TorBox** and your **Prowlarr or
 Jackett** under Accounts. That's it: pick a show and press play.
 
+## Update
+
+```sh
+omarchy plugin update io.github.asemhub.omaanime
+omarchy restart shell
+```
+
+Restart the shell once after every update, also one made from a plugin manager: until then the running shell keeps the
+old window.
+
 ## Remove
 
 Quit the player first (`q` in its window), then:

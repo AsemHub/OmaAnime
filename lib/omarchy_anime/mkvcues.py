@@ -274,13 +274,14 @@ def read_range(url: str, start: int, length: int, timeout: float) -> tuple[bytes
     time (`read1`), the clock checked between them and the socket's own timeout shrunk to the time left, so a host that
     answers 206 and then drips bytes ends the read on time. The body is capped at `length` while reading. No redirect
     is followed (`oma_no_redirect`): the link is the one the player opened, the address `providers.range_check` ended
-    at, and it may carry the account key. urllib verifies the certificate. Raises ReadFailed."""
+    at, and it may carry the account key. The host must resolve to a public address and the connection goes to that
+    address (`oma_public`, `core._connect_public`). urllib verifies the certificate. Raises ReadFailed."""
     if timeout <= 0:
         raise ReadFailed("the reference's deadline has passed")
     deadline = time.monotonic() + timeout
     req = urllib.request.Request(url, headers={"User-Agent": core.USER_AGENT,
                                                "Range": f"bytes={start}-{start + length - 1}"})
-    req.oma_cap, req.oma_no_redirect = length, True
+    req.oma_cap, req.oma_no_redirect, req.oma_public = length, True, True
     try:
         with core.guarded_urlopen()(req, timeout=timeout) as resp:
             if resp.status != 206:
@@ -319,8 +320,8 @@ def read_range(url: str, start: int, length: int, timeout: float) -> tuple[bytes
         raise ReadFailed(f"answered {exc.code}") from None
     except Exception as exc:                            # noqa: BLE001 - redirects refused, URLError, timeouts: no read
         errors = core._http_errors()
-        if isinstance(exc, (errors.RedirectRefused, errors.TooLarge)):
-            # Their text names the target's origin (scheme, host, port) or a byte count, never a path or query.
+        if isinstance(exc, (errors.RedirectRefused, errors.TooLarge, errors.NotPublic)):
+            # Their text names an origin (scheme, host, port), a host's addresses or a byte count, never a path.
             raise ReadFailed(f"{type(exc).__name__}: {exc}"[:200]) from None
         # Any other error's text may quote the link (`http.client.InvalidURL` quotes its path and query, and a key can
         # sit in a path segment): its type only.

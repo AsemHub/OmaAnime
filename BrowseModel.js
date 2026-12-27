@@ -1492,8 +1492,15 @@ function accountPlan(a) {
   return plan === "" || /^[0-9]+$/.test(plan) ? "" : plan
 }
 
-function accountLine(provider, a) {
-  a = a && typeof a === "object" ? a : {}
+// Whether `accounts` has said anything about a provider yet: its block always holds `present`, true or false.
+function accountKnown(a) {
+  return !!a && typeof a === "object" && typeof a.present === "boolean"
+}
+
+// `reading`: an `accounts` read is running (`Service.accountsLoading`). Until the first answer the plugin does not
+// know: "not connected" is said only when it was read. An answer already shown stays through a later read.
+function accountLine(provider, a, reading) {
+  if (!accountKnown(a)) return reading ? "checking…" : "could not be checked"
   if (!a.present) return "not connected"
   var parts = []
   if (a.error) return "signed in · " + String(a.error)

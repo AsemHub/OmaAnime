@@ -1480,7 +1480,8 @@ def _pick_from_zip(log: Log, blob: bytes, cand: dict, plan: dict) -> tuple[str, 
 
 
 def _fetch(url: str) -> bytes:
-    status, blob, _ = get_capped(url, MAX_FILE_BYTES, timeout=FETCH_TIMEOUT_S)
+    # OpenSubtitles' answer names the address: only https on a public host, at a public address.
+    status, blob, _ = get_capped(url, MAX_FILE_BYTES, timeout=FETCH_TIMEOUT_S, public=True)
     if status != 200 or not blob:
         raise StageError("extsubs.fetch", f"status {status}, {len(blob)} bytes")
     return blob

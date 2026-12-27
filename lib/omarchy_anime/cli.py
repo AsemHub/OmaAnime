@@ -2884,7 +2884,7 @@ def resolve_ranked(args, log: Log, settings: dict, dry_run: bool, ranked_sink: l
         """The stream's range check, once per stream, before anything else opens its link: a redirect is
         followed here only, to https on a public host, and the address it ended at replaces the link, so the probe
         and the player (which follow none) open that. False, with the release's row, when the stream does not
-        answer or its redirect was refused (`redirect_refused`: `say.probe_kind` reads it)."""
+        answer, its redirect was refused, or its host has no public address (`say.refused_row`)."""
         if "range" not in stream:
             stream["range"] = range_check(http, log, stream["download"])
             final = stream["range"].pop("url", None)
@@ -2897,8 +2897,7 @@ def resolve_ranked(args, log: Log, settings: dict, dry_run: bool, ranked_sink: l
         told_unreachable.append(stream)
         refused = stream["range"].get("refused")
         if refused:
-            probe_errors.append({"provider": stream.get("provider"), "id": cand["id"], "stage": "stream.redirect",
-                                 "redirect_refused": True, "error": f"redirect refused ({refused.get('why')})"})
+            probe_errors.append({"provider": stream.get("provider"), "id": cand["id"], **saymod.refused_row(refused)})
         else:
             probe_errors.append({"provider": stream.get("provider"), "id": cand["id"], "stage": "stream.probe",
                                  "error": f"unreachable ({stream['range'].get('error')})"})
@@ -3990,8 +3989,9 @@ def diagnose_failure(probes: list[dict], settings: dict, outlook: dict) -> tuple
         # Nothing was asked, so the shape of the release list says nothing about why.
         return ("No provider was in a position to try this episode.",
                 f"Check the TorBox or Real-Debrid token — {ACCOUNTS}.")
-    if saymod.all_redirects_refused(probes):
-        return saymod.REDIRECT_REFUSED
+    unsafe = saymod.all_addresses_refused(probes)
+    if unsafe is not None:
+        return unsafe
     downloading = saymod.torbox_downloading(probes)
     if downloading is not None:
         return f"TorBox is downloading it ({downloading} %).", saymod.dub_clause(probes)

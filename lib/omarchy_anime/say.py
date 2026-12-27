@@ -653,10 +653,13 @@ def probe_kind(probe: dict) -> str:
                     dub's language, or "");
     "redirect"    — its stream server sent the link on to an address that is not https on a public host, which the
                     plugin did not follow (`redirect_refused`);
+    "address"     — its stream server's name led to no public address here, so nothing was opened (`address_refused`);
     "other"       — any other answer.
     """
     if probe.get("redirect_refused"):
         return "redirect"
+    if probe.get("address_refused"):
+        return "address"
     if probe.get("queued"):
         return "queued"
     if probe.get("skipped"):
@@ -755,9 +758,26 @@ REDIRECT_REFUSED = ("The video server tried to move this episode to an address t
                     "Try again in a little while.")
 
 
-def all_redirects_refused(probes: list[dict]) -> bool:
-    """Every row is a redirect the plugin refused (`probe_kind` "redirect")."""
-    return bool(probes) and all(probe_kind(p) == "redirect" for p in probes)
+# The network's own answer for the stream server's name was no public address. "Fake IP" is what the proxy apps that do
+# it call the setting.
+ADDRESS_REFUSED = ("Your network gave no public address for the video server, so the episode wasn't opened.",
+                   "A VPN or proxy app with \"fake IP\" DNS does this: turn that setting off, then try again.")
+
+
+def refused_row(refused: dict) -> dict:
+    """The fields of a probe row for a stream `providers.range_check` refused (its answer's `refused`)."""
+    if refused.get("reason") == "not_public_address":
+        return {"stage": "stream.address", "address_refused": True, "error": f"address refused ({refused.get('why')})"}
+    return {"stage": "stream.redirect", "redirect_refused": True, "error": f"redirect refused ({refused.get('why')})"}
+
+
+def all_addresses_refused(probes: list[dict]) -> tuple[str, str] | None:
+    """The words when every row is a stream the plugin would not open for its address: a redirect it refused, or a name
+    with no public address (which leads when there are both: it is the one the viewer can change). Else None."""
+    kinds = {probe_kind(p) for p in probes or []}
+    if not kinds or not kinds <= {"redirect", "address"}:
+        return None
+    return ADDRESS_REFUSED if "address" in kinds else REDIRECT_REFUSED
 
 
 def failure(probes: list[dict], settings: dict, outlook: dict) -> dict:
@@ -769,8 +789,9 @@ def failure(probes: list[dict], settings: dict, outlook: dict) -> dict:
     if not list(probes or []):
         return {"headline": "Nothing was found for this episode.",
                 "action": "", "hint": "It may not have been released yet."}
-    if all_redirects_refused(probes):
-        return {"headline": REDIRECT_REFUSED[0], "action": REDIRECT_REFUSED[1], "hint": ""}
+    unsafe = all_addresses_refused(probes)
+    if unsafe is not None:
+        return {"headline": unsafe[0], "action": unsafe[1], "hint": ""}
     downloading = torbox_downloading(probes)
     if downloading is not None:
         # A release TorBox queued is why the play stopped. First, because it is the

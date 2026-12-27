@@ -163,8 +163,8 @@ you can read it there, as it can read your token files; no other user can.
 itself, a few seconds after the episode starts, when the file has no track in your language and you have a Subdl or
 OpenSubtitles key: two or three ranges of the file (its first 64 KiB, its last 64 KiB, and the part of its index
 that lists subtitle times, at most 2 MiB), to align files found by name with the file's own subtitles and to compute
-the moviehash above. The certificate is verified, only an https address on a public host is opened, and no redirect is
-followed. What it reads stays on this computer; the address is not written to the plugin's log.
+the moviehash above. The certificate is verified, only an https address on a public host is opened (see **Addresses on
+your own network**), and no redirect is followed. What it reads stays on this computer; the address is not written to the plugin's log.
 
 **The subtitle-track check** (`ffprobe`, before a play, when a release's languages are not known) reads the same
 address, so it checks the certificate too: the plugin tells ffprobe to verify it, gives it only an https address,
@@ -180,6 +180,22 @@ the track check need FFmpeg 8.1 or later for this (FFmpeg 8.0 and 8.0.1, the 8.0
 to follow no redirect): with an older FFmpeg the player is not given the address (the popout says to update FFmpeg and close the
 player window), and the track check is not used.
 TorBox's servers have not redirected in any play recorded while this was written.
+
+**Addresses on your own network.** Some addresses come from a service's answer: a stream, a cover, a TVmaze picture, a
+subtitle file. The plugin's own requests to them (its check of the stream and the subtitle timing check included) must
+not reach a device on your network through a name that only looks public. So the plugin looks the name up once, keeps
+only public addresses and connects to one of those; the certificate must still match the name. When there is none,
+nothing is sent, the log says `not_public` with the addresses it got, and for a stream the popout says "Your network gave
+no public address for the video server, so the episode wasn't opened." What this does not cover:
+- **The player and `ffprobe`** look the name up again themselves. The plugin's check has just refused a name without a
+  public address, but they are not given the address it saw (with an address in place of the name, FFmpeg does not tell
+  the server which name it wants, which many hosts need). There the certificate check is what stops another server.
+- **A proxy you set** (`https_proxy`) is given the name and looks it up itself, so the address is the proxy's choice.
+- **"Fake IP" DNS**, which some VPN and proxy apps use, answers every name with an address from `198.18.0.0/15`. That is
+  not a public address, so with it no episode plays and no cover loads: turn that setting off.
+- **The services' own fixed addresses** (AniList, TorBox, Real-Debrid and the others named above) are written in the
+  plugin, not taken from an answer, so they are asked as usual: https, with the certificate checked.
+- **Servers you added yourself** (Prowlarr, Jackett, an add-on's own requests) may be on your network, as they should.
 
 The plugin never joins a torrent swarm: nothing is uploaded to other peers, and nothing is fetched
 from a package registry while it runs.

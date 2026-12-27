@@ -19,7 +19,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 # The name the plugin's own directories and runtime files carry, so it shares none of them with another
 # plugin with the same CLI name; the CLI binary keeps its `omarchy-anime` name because it lives
 # inside the plugin folder.
@@ -1403,7 +1403,7 @@ DEFAULT_MAX_BYTES = 16 * 1024 * 1024
 LARGE_MAX_BYTES = 64 * 1024 * 1024
 
 
-def get_capped(url: str, cap: int, timeout: float) -> tuple[int, bytes, dict]:
+def get_capped(url: str, cap: int, timeout: float, public: bool = False) -> tuple[int, bytes, dict]:
     """GET with the response body capped **while reading**, not after. Raises StageError past the cap,
     and urllib's own errors (URLError, TimeoutError, OSError) when the host does not answer.
 
@@ -1411,12 +1411,18 @@ def get_capped(url: str, cap: int, timeout: float) -> tuple[int, bytes, dict]:
     answering a gigabyte would be in memory first. `read_capped` checks `Content-Length` first (measured
     present on the storage host) and stops reading the moment the cap is crossed either way. (`Http.request`
     reads every answer through the same `read_capped`, to `max_bytes` or `DEFAULT_MAX_BYTES`.)
+
+    `public`: for an address a service's answer named, held to `Http.request`'s `public_only` rules
+    (`reason="not_public"`). An add-on's own download (`ctx.http.get_capped`) may be on the viewer's network.
     """
     import urllib.request                               # loaded by the calls that need it, not by `status`
     from http.client import IncompleteRead
     errors = _http_errors()
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
-    req.oma_cap, req.oma_same_origin = cap, carries_secret(url)
+    req.oma_cap, req.oma_same_origin, req.oma_public = cap, carries_secret(url), public
+    refusal = public_https_refusal(url) if public else None
+    if refusal:
+        raise StageError("http.capped", refusal, "the address is not one this call fetches", reason="not_public")
     try:
         resp = guarded_urlopen()(req, timeout=timeout)
     except errors.TooLarge as big:                      # a redirect's own body, read to the cap
@@ -1425,6 +1431,8 @@ def get_capped(url: str, cap: int, timeout: float) -> tuple[int, bytes, dict]:
     except errors.RedirectRefused as moved:
         raise StageError("http.capped", str(moved), "the redirect was not followed", reason=moved.reason,
                          status=moved.code, to=moved.to)
+    except errors.NotPublic as local:
+        raise StageError("http.capped", str(local), NOT_PUBLIC_SUGGEST, reason=local.reason)
     with resp:
         try:
             body = read_capped(resp, cap, resp.headers)
@@ -1461,10 +1469,10 @@ def _once(build):
 
 @_once
 def _http_errors():
-    """`TooLarge`, `RedirectRefused` and `CrossOriginRedirect` (`core.TooLarge` and so on), made on first use. They
-    are `URLError`s, so a bare `urlopen`'s `except URLError` or `except OSError` (`providers.range_check`, an add-on's
-    own) still holds when the guard refuses a redirect; and importing `core` loads no `urllib.error` (the `status`
-    poll's CPU). Inside `core` they are named through this function: a bare name never reaches the module's
+    """`TooLarge`, `RedirectRefused`, `CrossOriginRedirect` and `NotPublic` (`core.TooLarge` and so on), made on first
+    use. They are `URLError`s, so a bare `urlopen`'s `except URLError` or `except OSError` (`providers.range_check`, an
+    add-on's own) still holds when the guard refuses a redirect; and importing `core` loads no `urllib.error` (the
+    `status` poll's CPU). Inside `core` they are named through this function: a bare name never reaches the module's
     `__getattr__`."""
     import types
     import urllib.error
@@ -1498,10 +1506,18 @@ def _http_errors():
             super().__init__(code, to, "", "cross_origin_redirect",
                              f"a {code} redirect to another origin ({to}) was refused")
 
-    for cls in (TooLarge, RedirectRefused, CrossOriginRedirect):
+    class NotPublic(Refusal):
+        """A request held to public hosts whose host has no public address (`_connect_public`): no connection was
+        made. Its text names the host and the addresses it resolved to, never the URL's path or query."""
+
+        def __init__(self, text: str):
+            super().__init__(text)
+            self.reason = "not_public"              # URLError sets it to the text
+
+    for cls in (TooLarge, RedirectRefused, CrossOriginRedirect, NotPublic):
         cls.__qualname__ = cls.__name__
     return types.SimpleNamespace(TooLarge=TooLarge, RedirectRefused=RedirectRefused,
-                                 CrossOriginRedirect=CrossOriginRedirect)
+                                 CrossOriginRedirect=CrossOriginRedirect, NotPublic=NotPublic)
 
 
 def url_origin(url: str) -> tuple[str, str, int | None]:
@@ -1554,15 +1570,31 @@ def carries_secret(url: str, headers: dict | None = None, data: bytes | None = N
 _LOCAL_SUFFIXES = (".localhost", ".local", ".lan", ".home.arpa", ".internal")
 
 
+def public_address(ip) -> bool:
+    """`ip` (an `ipaddress` address) is a public unicast one: the one rule for an address written in a link and for
+    what a name resolves to. `is_global` alone also accepts multicast, `::127.0.0.1` and other old forms that carry an
+    IPv4 address, and any NAT64 address (`64:ff9b::7f00:1` is 127.0.0.1 behind the translator): of IPv6 only 2000::/3,
+    where every public address is, and the two forms that stand for an IPv4 address, judged by that address."""
+    import ipaddress
+    if ip.version == 6:
+        nat64 = ip in ipaddress.IPv6Network("64:ff9b::/96")
+        v4 = ip.ipv4_mapped or (ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF) if nat64 else None)
+        if v4 is None:
+            return ip in ipaddress.IPv6Network("2000::/3") and ip.is_global
+        ip = v4
+    return ip.is_global and not ip.is_multicast
+
+
 def public_https_refusal(url: str) -> str | None:
     """Why `url` is not an https address on a public host, or None: the one rule for covers and stills, every
     `Http.request(public_only=True)` and its redirects, and a provider's stream link (`providers.stream_refusal`).
     Refused: another scheme; a host that is not plain ASCII or holds `%` (mpv reads `%31%32%37.0.0.1` and fullwidth
     digits as 127.0.0.1, urllib the first, though neither parser below does); `localhost`, the local suffixes and a
-    single-label name; an IP address that is not global, or is multicast, in any form the C library reads (`127.1`,
-    `2130706433`, `0x7f.1`, `[::1]`). A public name that resolves to a local address is not caught here: https stops it
-    at the certificate, before the request is sent, in urllib and in mpv (the launcher's
-    `--tls-verify=yes`)."""
+    single-label name; an IP address that is not public (`public_address`), in any form the C library reads (`127.1`,
+    `2130706433`, `0x7f.1`, `[::1]`). It reads the text alone and looks no name up. What a name resolves to is held to
+    the same rule when the connection is made (`_connect_public`, every `oma_public` request). mpv and ffprobe look the
+    name up themselves: there a name that leads to a local address is stopped only by the certificate, before the
+    request is sent (`--tls-verify=yes`, `tls_verify`)."""
     import ipaddress
     import socket
     try:
@@ -1585,11 +1617,91 @@ def public_https_refusal(url: str) -> str | None:
         except (OSError, ValueError):
             ip = None
     if ip is not None:
-        mapped = getattr(ip, "ipv4_mapped", None) or ip
-        return None if mapped.is_global and not mapped.is_multicast else f"host {host} is not a public address"
+        return None if public_address(ip) else f"host {host} is not a public address"
     if host == "localhost" or host.endswith(_LOCAL_SUFFIXES) or "." not in host:
         return f"host {host} is a local name"
     return None
+
+
+# What to check when a public name resolves to no public address, for the log.
+NOT_PUBLIC_SUGGEST = ("the name resolves to no public address on this network, so nothing was sent: compare "
+                      "`getent ahosts <host>`; a VPN or proxy app with fake-IP DNS (198.18.0.0/15), or a DNS filter, "
+                      "answers like this")
+
+
+def _connect_public(address, timeout, source_address=None):
+    """`socket.create_connection` for a request held to public hosts: the name is resolved once, answers that are not
+    `public_address` are dropped, and the socket is connected to an address from that same answer, so a second lookup
+    cannot give another one. Raises `NotPublic`, before any socket is opened, when none is left. The caller
+    (`http.client`) then checks the certificate against the name, as always."""
+    import ipaddress
+    import socket
+    host, port = address
+    found, public = [], []
+    for family, kind, proto, _, to in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+        found.append(str(to[0]))
+        try:
+            if public_address(ipaddress.ip_address(to[0])):
+                public.append((family, kind, proto, to))
+        except ValueError:                              # an address this Python cannot read is not one to trust
+            pass
+    if not public:
+        raise _http_errors().NotPublic(f"host {host} resolves to no public address "
+                                       f"({', '.join(dict.fromkeys(found[:4])) or 'no address'})")
+    failed = None
+    for family, kind, proto, to in public:
+        sock = None
+        try:
+            sock = socket.socket(family, kind, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(to)
+            return sock
+        except OSError as exc:
+            failed = exc
+            if sock is not None:
+                sock.close()
+    raise failed
+
+
+@_once
+def _public_https() -> type:
+    """The https handler of the opener `guarded_urlopen` installs, made on first use as `_redirect_guard` is."""
+    import http.client
+    import urllib.error
+    import urllib.request
+
+    def connection(host, **kwargs):
+        conn = http.client.HTTPSConnection(host, **kwargs)
+        # `http.client` opens its socket through this attribute. It is not a documented one: on a Python without it the
+        # request is refused, never sent unchecked.
+        if not hasattr(conn, "_create_connection"):
+            raise _http_errors().NotPublic(f"host {conn.host}: this Python's https client cannot be held to a public "
+                                           "address")
+        conn._create_connection = _connect_public
+        return conn
+
+    class _PublicHttps(urllib.request.HTTPSHandler):
+        """An `oma_public` request, each hop of its redirects included, connects through `_connect_public`. Any other
+        (the viewer's own servers, an add-on's request) connects as urllib does.
+
+        Through an https proxy the viewer configured (`https_proxy`), the socket goes to the proxy, which is often on
+        this machine, and the proxy resolves the name: the address is then the proxy's to choose, and only the text rule
+        (`public_https_refusal`) and the certificate hold here."""
+
+        def https_open(self, req):
+            if not getattr(req, "oma_public", False) or getattr(req, "_tunnel_host", None):
+                return super().https_open(req)
+            try:
+                return self.do_open(connection, req, context=self._context)
+            except urllib.error.URLError as exc:
+                if isinstance(exc.reason, _http_errors().NotPublic):        # `do_open` wraps every OSError
+                    raise exc.reason from None
+                raise
+
+    return _PublicHttps
 
 
 def _redirect_refusal(req, code: int, newurl: str) -> RedirectRefused | None:
@@ -1598,8 +1710,8 @@ def _redirect_refusal(req, code: int, newurl: str) -> RedirectRefused | None:
     `get_capped`) sets `oma_same_origin` and `oma_public`, and `providers.range_check` sets `oma_public` on a stream
     link, which carries its token: its redirect is followed only to https on a public host, and the address it ends
     at is the one ffprobe and mpv are given, which follow none themselves; the read of that same address by
-    `mkvcues.read_range` sets `oma_no_redirect` and follows none either. A bare `urlopen` that asks for none of these
-    gets the scheme rule alone."""
+    `mkvcues.read_range` sets `oma_no_redirect` too and follows none either. A bare `urlopen` that asks for none of
+    these gets the scheme rule alone."""
     errors = _http_errors()
     to = origin_label(newurl)
     if url_origin(newurl)[0] not in ("http", "https"):
@@ -1654,12 +1766,13 @@ def _redirect_guard() -> type:
 @_once
 def _guarded_opener():
     import urllib.request
-    return urllib.request.build_opener(_redirect_guard())
+    return urllib.request.build_opener(_redirect_guard(), _public_https())
 
 
 def guarded_urlopen():
-    """`urllib.request.urlopen`, with `_GuardedRedirects` in the opener it uses. urlopen stays the call site (the
-    tests and the add-ons' tests fake it there); the opener is installed again if anything replaced it."""
+    """`urllib.request.urlopen`, with `_GuardedRedirects` and `_PublicHttps` in the opener it uses. urlopen stays the
+    call site (the tests and the add-ons' tests fake it there); the opener is installed again if anything replaced
+    it."""
     import urllib.request
     opener = _guarded_opener()
     if getattr(urllib.request, "_opener", None) is not opener:
@@ -1670,7 +1783,7 @@ def guarded_urlopen():
 def __getattr__(name: str):
     if name == "_SameOriginRedirects":
         return _redirect_guard()
-    if name in ("TooLarge", "RedirectRefused", "CrossOriginRedirect"):
+    if name in ("TooLarge", "RedirectRefused", "CrossOriginRedirect", "NotPublic"):
         return getattr(_http_errors(), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -1763,8 +1876,9 @@ class Http:
           (a Torznab `<error>` arrives on 400/410/429 too).
         - `same_origin`: a redirect to another origin is refused (`reason="cross_origin_redirect"`). A request that
           carries a secret (`carries_secret`) gets this without asking.
-        - `public_only`: the URL and every redirect must be https on a public host (`public_https_refusal`), else
-          `reason="not_public"` before anything is sent. Any request: only http(s) URLs (`reason="scheme"`), and
+        - `public_only`: the URL and every redirect must be https on a public host (`public_https_refusal`), and the
+          host must resolve to a public address (`_connect_public`), else `reason="not_public"` before anything is
+          sent, not retried. Any request: only http(s) URLs (`reason="scheme"`), and
           only http(s) redirects (`_GuardedRedirects`).
         Error text never shows the raw `url` when `log_url` is given: urllib's exception text is masked.
         `log_body=False` logs an HTTP error body's length (`bytes`), never its first 300 bytes, for a call
@@ -1846,6 +1960,12 @@ class Http:
                                  "use the address the server itself answers on"
                                  if moved.reason == "cross_origin_redirect" else "the redirect was not followed",
                                  reason=moved.reason, status=moved.code)
+            except errors.NotPublic as local:
+                self.log.warn(component, "http", result="FAIL", ms=(time.monotonic() - t0) * 1000, method=method,
+                              url=shown, attempt=attempt, reason=local.reason, error=str(local), retry=False,
+                              suggest=NOT_PUBLIC_SUGGEST)
+                raise StageError(f"{component}.http", f"{method} {shown}: {local}", NOT_PUBLIC_SUGGEST,
+                                 reason=local.reason)
             except urllib.error.HTTPError as exc:
                 ms = (time.monotonic() - t0) * 1000
                 try:
